@@ -128,11 +128,16 @@ namespace
         }
     }
 
-    // The id the projection had before v7.11: a hash of the instance and its
-    // shape, with no notion of order. Kept only to recognise the items CS2 was
-    // already given under it, so the delivered record and the Storage Units can
-    // be carried across the change instead of being lost.
-    uint64_t LegacyIdFor(const ArmoryItem& item)
+    // The identity of an Armory instance: the instance and the shape CS2 draws
+    // for it.
+    //
+    // `withKills` reproduces the hash builds before v7.27 used, which also
+    // carried the saved StatTrak count. That is the one value that changes while
+    // the item exists, and an id that moved with it re-created the item after
+    // every match - removed and made again, which CS2 shows as a brand-new item
+    // with a NEW badge. Nothing new is derived from that variant; it exists only
+    // to recognise an item by the id such a build gave it.
+    uint64_t ShapeHash(const ArmoryItem& item, bool withKills)
     {
         uint64_t hash = 1469598103934665603ull;
         HashBytes(hash, item.instanceId.data(), item.instanceId.size());
@@ -151,13 +156,40 @@ namespace
         HashBytes(hash, &paintKit, sizeof(paintKit));
         HashBytes(hash, &seed, sizeof(seed));
         HashBytes(hash, &wearBits, sizeof(wearBits));
-        HashBytes(hash, &item.statTrak, sizeof(item.statTrak));
+
+        if (withKills)
+            HashBytes(hash, &item.statTrak, sizeof(item.statTrak));
+
         HashBytes(hash, &item.stickerKit, sizeof(item.stickerKit));
         HashBytes(hash, &item.keychain, sizeof(item.keychain));
         HashBytes(hash, &item.keychainSeed, sizeof(item.keychainSeed));
         HashBytes(hash, &item.keychainSticker, sizeof(item.keychainSticker));
 
-        return 0x9000000000000000ull | (hash & 0x0FFFFFFFFFFFFFFFull);
+        return hash;
+    }
+
+    // The id the projection had before v7.11: a hash of the instance and its
+    // shape, with no notion of order. Kept only to recognise the items CS2 was
+    // already given under it, so the delivered record and the Storage Units can
+    // be carried across the change instead of being lost.
+    uint64_t LegacyIdFor(const ArmoryItem& item)
+    {
+        return LootSOCache::ARMORY_ID_BASE |
+            (ShapeHash(item, false) & 0x0FFFFFFFFFFFFFFFull);
+    }
+
+    // The id a build before v7.27 would have given this exact instance (its hash
+    // carried the saved kill count). Used to recognise an item CS2 already has
+    // so it is not marked NEW again after the identity changed.
+    uint64_t PriorIdFor(const ArmoryItem& item)
+    {
+        const uint64_t hash = ShapeHash(item, true) & 0xFFFull;
+
+        if (item.createdAtMs == 0)
+            return LootSOCache::ARMORY_ID_BASE | hash;
+
+        const uint64_t created = item.createdAtMs & 0x000FFFFFFFFFFFFull;
+        return LootSOCache::ARMORY_ID_BASE | (created << 12) | hash;
     }
 
     // CS2's inventory is a list ordered by item id, newest first - which is why
@@ -172,16 +204,17 @@ namespace
     // time and its shape never change - so CS2's equipment references and the
     // Support/Storage bookkeeping stay valid. Bits 12..53 are the creation
     // millisecond, the low 12 bits keep two items added in the same millisecond
-    // apart, and bits 60/63 keep every Armory id above Valve's range.
+    // apart, and the 0x70 top byte keeps every Armory id above Valve's range
+    // while leaving bit 63 clear - the signed comparison above.
     uint64_t StableIdFor(const ArmoryItem& item)
     {
         const uint64_t hash = LegacyIdFor(item) & 0xFFFull;
 
         if (item.createdAtMs == 0)
-            return 0x9000000000000000ull | hash;   // no date: the hash alone, as before
+            return LootSOCache::ARMORY_ID_BASE | hash;   // no date: the hash alone
 
         const uint64_t created = item.createdAtMs & 0x000FFFFFFFFFFFFull;
-        return 0x9000000000000000ull | (created << 12) | hash;
+        return LootSOCache::ARMORY_ID_BASE | (created << 12) | hash;
     }
 
     bool ExtractString(const std::string& object, const char* key, std::string& out)
@@ -893,7 +926,9 @@ namespace ArmoryInventory
         if (!LootSOCache::ReadAttachments(item.id, current))
             return false;
 
-        if (item.definition == 1209)
+        // A patch is a sticker's twin: one tool definition, the kit in the same
+        // "sticker slot 0 id" attribute, and a card CS2 draws once on arrival.
+        if (item.definition == 1209 || item.definition == 4609)
         {
             return item.stickerKit > 0 && current.stickers[0].present &&
                 current.stickers[0].kit == item.stickerKit;
@@ -923,6 +958,10 @@ namespace ArmoryInventory
     {
         bool loaded = false;
         bool dirty = false;
+        // The file predates v7.27's version marker: its ids were hashed with the
+        // saved kill count, so none of them can be matched against an id derived
+        // now. Everything such a record covers is known to be delivered.
+        bool legacyFormat = false;
         std::unordered_set<uint64_t> ids;
     };
 
@@ -960,6 +999,14 @@ namespace ArmoryInventory
         while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0)
             text.append(buffer, static_cast<size_t>(file.gcount()));
 
+        g_delivered.legacyFormat = text.find("\"version\": 2") == std::string::npos;
+
+        if (g_delivered.legacyFormat)
+        {
+            Log("[armory-inventory] delivered record predates the stable-id fix: "
+                "this profile's items are treated as already delivered this session");
+        }
+
         for (size_t i = 0; i < text.size();)
         {
             if (text[i] >= '0' && text[i] <= '9')
@@ -975,6 +1022,26 @@ namespace ArmoryInventory
             else
             {
                 ++i;
+            }
+        }
+
+        // v7.33 moved the base from 0x9 to 0x7. The record still names the old
+        // ids, and carrying them over is what keeps the profile from arriving
+        // covered in NEW badges once. Bits 0..59 are the payload and are the
+        // same in both bases.
+        {
+            std::vector<uint64_t> moved;
+
+            for (uint64_t id : g_delivered.ids)
+            {
+                if ((id & LootSOCache::ARMORY_ID_PREFIX_MASK) == LootSOCache::ARMORY_ID_BASE_LEGACY)
+                    moved.push_back((id & 0x0FFFFFFFFFFFFFFFull) | LootSOCache::ARMORY_ID_BASE);
+            }
+
+            for (uint64_t id : moved)
+            {
+                if (g_delivered.ids.insert(id).second)
+                    g_delivered.dirty = true;
             }
         }
 
@@ -1000,7 +1067,7 @@ namespace ArmoryInventory
                 return;
             }
 
-            file << "{\n  \"source\": \"n1ssan-dll\",\n  \"ids\": [";
+            file << "{\n  \"source\": \"n1ssan-dll\",\n  \"version\": 2,\n  \"ids\": [";
 
             bool first = true;
 
@@ -1018,6 +1085,30 @@ namespace ArmoryInventory
             Log("[armory-inventory] cannot replace %s (error %lu)", path.c_str(), GetLastError());
             DeleteFileA(temporary.c_str());
         }
+        else
+        {
+            // The record now carries the version marker: every id in it is
+            // derived without the kill count and can be matched from now on.
+            g_delivered.legacyFormat = false;
+        }
+    }
+
+    // True when CS2 has already been given this item, however its id moved.
+    //
+    // The delivered record is the normal answer. An item whose id changed under
+    // a build whose hash carried the saved kill count is recognised by the id
+    // that build would give it, and a record written before the marker is
+    // treated as "everything in this profile is known" - its ids cannot be
+    // recomputed now, and each one was delivered.
+    bool DeliveredBefore(const ArmoryItem& item, uint64_t priorId)
+    {
+        if (g_delivered.legacyFormat)
+            return true;
+
+        if (g_delivered.ids.count(item.id) != 0)
+            return true;
+
+        return priorId != item.id && LootSOCache::HasItem(priorId);
     }
 
     void AdoptPending()
@@ -1034,13 +1125,21 @@ namespace ArmoryInventory
 
         // Snapshot the old managed set. New projection IDs are generation-scoped,
         // so the complete new set can be created before any old item is removed.
-        std::vector<uint64_t> previousIds;
+        // Both bases: the objects an earlier build created carry the old one
+        // and have to leave with this replacement, or the profile doubles up.
+        std::vector<uint64_t> currentIds;
+        std::vector<uint64_t> legacyIds;
         if (!LootSOCache::GetIdsByPrefix(
-                0x9000000000000000ull, 0xF000000000000000ull, previousIds))
+                LootSOCache::ARMORY_ID_BASE, LootSOCache::ARMORY_ID_PREFIX_MASK, currentIds) ||
+            !LootSOCache::GetIdsByPrefix(
+                LootSOCache::ARMORY_ID_BASE_LEGACY, LootSOCache::ARMORY_ID_PREFIX_MASK, legacyIds))
         {
             Log("[armory-inventory] replacement deferred: SOCache enumeration failed");
             return;
         }
+
+        std::vector<uint64_t> previousIds = std::move(currentIds);
+        previousIds.insert(previousIds.end(), legacyIds.begin(), legacyIds.end());
 
         std::vector<uint64_t> createdIds;
         createdIds.reserve(g_staged.size());
@@ -1082,7 +1181,7 @@ namespace ArmoryInventory
             if (!LootSOCache::HasItem(item.id))
                 ++missing;
 
-            if (g_delivered.ids.count(item.id) == 0)
+            if (!DeliveredBefore(item, PriorIdFor(item)))
                 ++unknown;
         }
 
@@ -1096,8 +1195,60 @@ namespace ArmoryInventory
         // Each item is created from its own projection. Nothing is linked: a
         // Storage Unit holds nothing on this side, because CS2 keeps what the
         // player puts inside it, so no item has to wait for another one.
-        for (const ArmoryItem& item : g_staged)
+        //
+        // Creation follows the instance date, oldest first. Every created item
+        // takes the next inventory position, CS2 lists the highest position
+        // first, and the file's order is the Armory's own: without this the
+        // newest item could be created before the oldest and land under it.
+        std::vector<size_t> creationOrder(g_staged.size());
+        for (size_t i = 0; i < creationOrder.size(); ++i)
+            creationOrder[i] = i;
+
+        std::stable_sort(creationOrder.begin(), creationOrder.end(),
+            [](size_t left, size_t right)
+            {
+                return g_staged[left].createdAtMs < g_staged[right].createdAtMs;
+            });
+
+        // Every charm kit a weapon in this profile carries. A charm hung on a
+        // weapon lives on that gun, not in the inventory grid: the profile keeps
+        // its instance (a detachment makes the item again), so one charm item
+        // per applied kit is left out of the projection for as long as it is
+        // applied. Without this the next replacement put the charm back on the
+        // grid a second after CS2 watched it leave - the "the charm I applied is
+        // still in my inventory" report.
+        std::vector<int> appliedCharmKits;
+
+        for (const ArmoryItem& staged : g_staged)
         {
+            if (staged.attachments.charm.present && staged.attachments.charm.kit > 0)
+                appliedCharmKits.push_back(staged.attachments.charm.kit);
+        }
+
+        for (size_t orderIndex : creationOrder)
+        {
+            const ArmoryItem& item = g_staged[orderIndex];
+
+            // 1355 is the charm item; its own kit is what a weapon's "keychain
+            // slot 0 id" names.
+            if (item.definition == 1355 && item.keychain > 0)
+            {
+                const auto applied = std::find(
+                    appliedCharmKits.begin(), appliedCharmKits.end(), item.keychain);
+
+                if (applied != appliedCharmKits.end())
+                {
+                    appliedCharmKits.erase(applied);
+
+                    if (LootSOCache::HasItem(item.id))
+                        LootSOCache::Remove(item.id);
+
+                    Log("[armory-inventory] charm id=%016llX (kit %d) is on a weapon: left out of the grid",
+                        static_cast<unsigned long long>(item.id), item.keychain);
+                    continue;
+                }
+            }
+
             desiredIds.push_back(item.id);
 
             // A weapon has to keep its SOCache object, because CS2's native
@@ -1111,17 +1262,24 @@ namespace ArmoryInventory
             // are replaced instead, which hands CS2 a fresh item carrying its kit
             // from the start - the same result as removing one in the Armory and
             // adding it again.
-            // A sticker or charm tool that already carries its projected kit is
-            // left in the cache: removing and re-creating it only costs the game
-            // thread, and the card it draws is the same either way. A graffiti or
-            // music kit is still replaced, because its tint, charges and anthem
+            // A sticker, charm or patch tool that already carries its projected
+            // kit is left in the cache: removing and re-creating it only costs the
+            // game thread, and the card it draws is the same either way. A graffiti
+            // or music kit is still replaced, because its tint, charges and anthem
             // live in attributes this check does not read.
+            //
+            // A patch is the same kind of tool as a sticker (one #CSGO_Tool_Patch,
+            // its kit in "sticker slot 0 id"), so a patch that arrived without its
+            // kit stayed an empty grey card with the generic "Patch" title. It is
+            // re-created once, carrying the kit from the start.
             const bool toolIdentityKept =
-                (item.definition == 1209 || item.definition == 1355) &&
+                (item.definition == 1209 || item.definition == 1355 ||
+                 item.definition == 4609) &&
                 LootSOCache::HasItem(item.id) && ToolCarriesProjection(item);
 
             if (LootSOCache::HasItem(item.id) && !toolIdentityKept &&
                 (item.definition == 1209 || item.definition == 1355 ||
+                 item.definition == 4609 ||
                  item.definition == 1349 || item.definition == 1314))
             {
                 if (LootSOCache::Remove(item.id))
@@ -1221,7 +1379,15 @@ namespace ArmoryInventory
             }
 
             LootSOCache::NewItem request{};
-            request.asNew = allowNew && g_delivered.ids.count(item.id) == 0;
+            // Never created as CS2's "new" item. The new bit replaces the
+            // inventory position with one shared value, and every Armory item
+            // that carried it landed in the same slot - CS2 then falls back to
+            // its own order and the whole set sinks under the default items,
+            // which is the "N1ssan is still at the bottom" report. A real
+            // position from NextPosition() is what puts each item in its place,
+            // newest last. `allowNew` still guards the burst above; it no longer
+            // decides the position.
+            request.pickup = 0;
             request.id = item.id;
             request.definition = item.definition;
             request.quality = item.quality;
@@ -1318,6 +1484,11 @@ namespace ArmoryInventory
             if (g_delivered.ids.insert(id).second)
                 g_delivered.dirty = true;
         }
+
+        // The record gains its version marker on this save, also when every id
+        // was already in it.
+        if (g_delivered.legacyFormat)
+            g_delivered.dirty = true;
 
         SaveDelivered();
 
@@ -1465,6 +1636,101 @@ namespace ArmoryInventory
         return g_adoptionGeneration.load();
     }
 
+    namespace
+    {
+        // "instance#N": one unit of a stacked tool (the Bridge projects one item
+        // per unit). False for an instance id without the suffix.
+        bool ParseStackUnit(const std::string& instanceId, std::string& base, int& index)
+        {
+            const size_t mark = instanceId.rfind('#');
+
+            if (mark == std::string::npos || mark + 1 >= instanceId.size())
+                return false;
+
+            int value = 0;
+
+            for (size_t i = mark + 1; i < instanceId.size(); ++i)
+            {
+                const char c = instanceId[i];
+
+                if (c < '0' || c > '9')
+                    return false;
+
+                value = value * 10 + (c - '0');
+
+                if (value > 10000)
+                    return false;
+            }
+
+            if (value <= 0)
+                return false;
+
+            base = instanceId.substr(0, mark);
+            index = value;
+            return true;
+        }
+    }
+
+    bool RetireConsumedStackUnit(uint64_t consumedId)
+    {
+        std::string consumedInstance;
+        std::string base;
+        int consumedIndex = 0;
+        uint64_t highestId = 0;
+        int highestIndex = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+
+            for (const auto& item : g_inventoryItems)
+            {
+                if (item.id == consumedId)
+                {
+                    consumedInstance = item.instanceId;
+                    break;
+                }
+            }
+
+            if (!ParseStackUnit(consumedInstance, base, consumedIndex))
+                return false;
+
+            for (const auto& item : g_inventoryItems)
+            {
+                std::string candidateBase;
+                int candidateIndex = 0;
+
+                if (!ParseStackUnit(item.instanceId, candidateBase, candidateIndex) ||
+                    candidateBase != base)
+                    continue;
+
+                if (candidateIndex > highestIndex)
+                {
+                    highestIndex = candidateIndex;
+                    highestId = item.id;
+                }
+            }
+        }
+
+        // Using a unit takes that unit's object out of the inventory; the Armory
+        // then lowers the stack's count, so the projection is units 1..N-1 and
+        // the unit that no longer exists is the highest one. Detach it here as
+        // well, or the last unit stays on the grid while the unit the player
+        // used is created again by the next projection.
+        if (!highestId || highestId == consumedId || highestIndex <= consumedIndex)
+            return false;
+
+        if (!LootSOCache::Remove(highestId, false))
+        {
+            Log("[use-tool] stack unit %s used but the last unit %016llX could not be retired",
+                consumedInstance.c_str(), static_cast<unsigned long long>(highestId));
+            return false;
+        }
+
+        Log("[use-tool] stack unit %s used: the last unit %016llX was retired so the stack shrinks by one",
+            consumedInstance.c_str(), static_cast<unsigned long long>(highestId));
+        return true;
+    }
+
     bool SessionInfo(std::string& profileId, int& inventoryRevision)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1476,6 +1742,30 @@ namespace ArmoryInventory
     std::string BridgeDirectory()
     {
         return g_bridgeDirectory;
+    }
+
+    uint64_t ProjectedItemId(
+        const char* instanceId,
+        uint16_t definition,
+        int quality,
+        int rarity,
+        int paintKit,
+        int seed,
+        float wear,
+        int statTrak,
+        uint64_t createdAtMs)
+    {
+        ArmoryItem item;
+        item.instanceId = instanceId ? instanceId : "";
+        item.definition = definition;
+        item.quality = quality;
+        item.rarity = rarity;
+        item.paintKit = paintKit;
+        item.seed = seed;
+        item.wear = wear;
+        item.statTrak = statTrak;
+        item.createdAtMs = createdAtMs;
+        return StableIdFor(item);
     }
 
     // Exact projected-item lookup by SOCache ID. Kept for diagnostics and any

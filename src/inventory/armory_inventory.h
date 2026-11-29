@@ -61,6 +61,24 @@ namespace ArmoryInventory
     bool HasItems();
     bool GetTargetForItemId(uint64_t itemId, TargetSkin& target);
 
+    // The id the projection gives an item with these values.
+    //
+    // Deliberately exported: an item the runtime creates itself (a container
+    // drop) must carry the id the Armory's own projection will give it once the
+    // Bridge has written the drop into the profile. Without that the next Apply
+    // would remove it and create it again under another id, and CS2 would treat
+    // the player's new item as a different one.
+    uint64_t ProjectedItemId(
+        const char* instanceId,
+        uint16_t definition,
+        int quality,
+        int rarity,
+        int paintKit,
+        int seed,
+        float wear,
+        int statTrak,
+        uint64_t createdAtMs);
+
     // Copies the committed managed set (guard: safe from the game thread).
     bool SnapshotManagedItems(std::vector<ManagedItem>& out);
 
@@ -75,6 +93,12 @@ namespace ArmoryInventory
     // How many committed items carry a definition: a Storage Unit's contents
     // and a detachment pack's charges are counted from these.
     int CountManagedByDefinition(uint16_t definition);
+
+    // A stacked tool is projected as one item per unit ("instance#N"). Using
+    // one unit in CS2 detaches that unit's object; the Armory then lowers the
+    // stack's count. This detaches the unit that stops existing as well (the
+    // highest one), so the next projection does not create the used unit again.
+    bool RetireConsumedStackUnit(uint64_t consumedId);
 
     // Increments every time a new projection is published, so a module holding
     // runtime state per item (the tools' storage units) can re-apply it after

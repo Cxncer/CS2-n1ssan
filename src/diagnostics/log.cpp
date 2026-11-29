@@ -22,6 +22,10 @@ namespace
     FILE* g_logFile = nullptr;
     char g_logPath[MAX_PATH]{};
     char g_sessionMarkerPath[MAX_PATH]{};
+
+    // What the previous session's marker said, captured by LogInit before this
+    // session's marker replaces it.
+    bool g_previousSessionCrashed = false;
     char g_statusPath[MAX_PATH]{};
     char g_statusDirectory[MAX_PATH]{};
     // The DLL's build id is the overlay stamp, not a second number: a log line
@@ -234,6 +238,8 @@ void LogInit(const std::string& dllPath)
     else
         g_sessionMarkerPath[0] = '\0';
 
+    g_previousSessionCrashed = previousSessionHung;
+
     // One session is tens of thousands of lines; without a cap the file becomes
     // too large to read when a bug report is needed. Keep the previous session
     // as n1ssanlogs.prev.md instead of deleting history outright.
@@ -436,6 +442,11 @@ void LogMarkCleanExit()
         DeleteFileA(g_sessionMarkerPath);
         g_sessionMarkerPath[0] = '\0';
     }
+}
+
+bool LogPreviousSessionCrashed()
+{
+    return g_previousSessionCrashed;
 }
 
 const char* StatusDirectoryPath()

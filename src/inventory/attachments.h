@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // Sticker and charm attachments on an econ item.
 //
@@ -137,6 +138,38 @@ namespace Attachments
     // on the game thread while the inventory is open; Armory mode only.
     void ObserveAndPersist();
 
+    /**
+     * A case opened in CS2, as the Bridge has to hear it: the case and its key
+     * are spent, and the drop becomes an Armory instance under the same id the
+     * runtime gave the item in the game.
+     */
+    struct ContainerOpen
+    {
+        std::string caseInstanceId;
+        std::string keyInstanceId;
+        std::string dropInstanceId;
+        std::string createdAt;        // ISO
+        std::string tradableAfter;    // ISO
+        int   definition = 0;
+        int   paintKit = 0;
+        int   rarity = 1;
+        int   quality = 4;
+        int   seed = 0;
+        float wear = 0.0f;
+        bool  statTrak = false;
+        bool  souvenir = false;
+    };
+
+    // Reports one container opening to the Bridge (the detection file it polls).
+    void RecordContainerOpen(const ContainerOpen& open);
+
+    // A tool the runtime spent in the player's place - the Charm Detachment
+    // Pack. The Armory profile owns the count, so the Bridge has to be told or
+    // its next Apply puts the pack straight back and CS2's popup never sees it
+    // leave (it keeps spinning). `instanceId` is the Armory instance the
+    // projection came from.
+    void RecordToolConsumed(const std::string& instanceId);
+
     // Immediately persist an attachment applied through CS2's UseTool flow.
     // This avoids relying on the observer having captured a pre-apply baseline.
     void RecordApplied(
@@ -145,5 +178,8 @@ namespace Attachments
         const char* sourceToolInstanceId,
         bool charm,
         int stickerSlot,
-        bool sourceToolConsumed);
+        bool sourceToolConsumed,
+        // A patch tool on an agent: same slot, but the Bridge consumes a
+        // "patch" instance rather than a "sticker" one.
+        bool patch = false);
 }

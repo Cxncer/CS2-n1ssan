@@ -465,7 +465,7 @@ namespace Tools
             request.attachments = item.attachments;
             request.customName = item.customName;
             request.casketId = unit;
-            request.asNew = false;
+            request.pickup = 0;
 
             if (LootSOCache::HasItem(item.id) && !LootSOCache::Remove(item.id, false))
                 return false;
@@ -973,6 +973,14 @@ namespace Tools
             const bool removed = LootSOCache::Remove(packId, false);
             const bool told = NativeApply::NotifyCustomization(
                 0, "keychain_tool_charges", packId);
+
+            // The pack is spent, so it has to leave the profile too: while the
+            // Armory still lists it the next projection re-creates it right
+            // after CS2 watched it go, and the popup waits for an item that
+            // never stays gone.
+            ArmoryInventory::ManagedItem spent;
+            if (ArmoryInventory::FindManaged(packId, spent))
+                Attachments::RecordToolConsumed(spent.instanceId);
 
             Log("[tools] charm detachments: pack %llu used - %d now (item %s, popup %s)",
                 static_cast<unsigned long long>(packId), DetachmentsRemaining(),

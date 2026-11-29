@@ -11,8 +11,11 @@
 void SetCustomName(uintptr_t item, const std::string& name);
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 
@@ -49,6 +52,11 @@ namespace
     constexpr int VFUNC_SO_DESTROYED = 2;
     // An item's position carries this bit until CS2 acknowledges it ("NEW").
     constexpr uint32_t NEW_ITEM_FLAG = 0x40000000u;
+    // How long a crate drop keeps it. CS2's weapon-case reveal keeps a
+    // six-second timer and is answered by a new unacknowledged found-in-crate
+    // item; settling the drop at the usual grace took that item away while the
+    // reveal was still waiting, and the page drew black.
+    constexpr uint64_t CRATE_SETTLE_GRACE_MS = 10000;
     constexpr int VFUNC_TYPECACHE_REMOVE = 3;
     constexpr int VFUNC_ITEM_DESTRUCT = 1;
     constexpr int SO_EVENT_INCREMENTAL = 4;
@@ -73,10 +81,13 @@ namespace
     // low and high 32 bits.
     constexpr int ATTR_CASKET_ID_LOW = 272;
     constexpr int ATTR_CASKET_ID_HIGH = 273;
-    // How an item arrived, in the low bits of a NEW position (Lootline
-    // PICKUP_PURCHASED). CS2 reads the position as "bit 30 + pickup method", so
-    // a plain slot number there is not a valid pickup.
-    constexpr uint32_t PICKUP_PURCHASED = 4;
+    // How an item arrived, in the low bits of a NEW position. CS2 reads the
+    // position as "bit 30 + pickup method", so a plain slot number there is not
+    // a valid pickup; the values live in loot_socache.h beside NewItem::pickup.
+
+    // When each Armory item was first seen NEW (AcknowledgeSettledNew).
+    std::mutex g_newSeenMutex;
+    std::unordered_map<uint64_t, uint64_t> g_newSeen;
 
     CreateTypeCacheFn g_createTypeCache = nullptr;
     uint32_t g_soCacheOffset = 0;
@@ -403,6 +414,75 @@ namespace
 
         return reinterpret_cast<uintptr_t>(cached);
     }
+
+    // One walk serves both jobs: the highest slot NextPosition() numbers from,
+    // and the once-per-session slot report.
+    struct NextPositionContext
+    {
+        struct Row { uint32_t slot; uint16_t def; uint64_t id; };
+
+        uint32_t highest = 0;
+        uint32_t lowest = 0xFFFFFFFFu;
+        int      total = 0;
+        int      positioned = 0;
+        Row      rows[8]{};
+        int      used = 0;
+    };
+
+    // Lootline's NextPosition visitor (game_inventory.cpp:1558) counts only the
+    // slots Valve issued (it skips its own 0x7 ids), which gave every Armory
+    // item the same slot and sank the whole group below Valve's own in the grid.
+    // Every slot counts here, the Armory's included, so each new item lands
+    // above the last.
+    bool NextPositionVisitor(void* item, uint64_t id, void* user)
+    {
+        uint32_t position = 0;
+        uint16_t definition = 0;
+
+        __try
+        {
+            const EconItem* econ = static_cast<const EconItem*>(item);
+            position = econ->inventory;
+            definition = econ->definition;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return true;
+        }
+
+        NextPositionContext* context = static_cast<NextPositionContext*>(user);
+
+        const uint32_t slot = position & 0x3FFFFFFFu;
+
+        context->total += 1;
+        if (!slot)
+            return true;
+
+        context->positioned += 1;
+        if (slot < context->lowest) context->lowest = slot;
+        if (slot > context->highest) context->highest = slot;
+
+        // Keep the eight highest slots: the game's own default loadout is what
+        // an ordering report needs to be compared against.
+        if (context->used == 8 && slot <= context->rows[7].slot)
+            return true;
+
+        int at = context->used < 8 ? context->used : 7;
+        while (at > 0 && context->rows[at - 1].slot < slot)
+        {
+            context->rows[at] = context->rows[at - 1];
+            at -= 1;
+        }
+
+        context->rows[at].slot = slot;
+        context->rows[at].def = definition;
+        context->rows[at].id = id;
+
+        if (context->used < 8)
+            context->used += 1;
+
+        return true;
+    }
 }
 
 namespace LootSOCache
@@ -430,6 +510,12 @@ namespace LootSOCache
         Log("[socache] CreateBaseTypeCache initialized @ %p",
             reinterpret_cast<void*>(g_createTypeCache));
         return true;
+    }
+
+    bool InventoryReady()
+    {
+        void* inv = LocalInventory();
+        return inv && ItemTypeCache(inv) != nullptr;
     }
 
     bool WaitForInventory(int timeoutMs)
@@ -484,6 +570,24 @@ namespace LootSOCache
         if (!FindItemInCache(tc, id, item))
             return nullptr;
         return item;
+    }
+
+    bool ReadDefinition(uint64_t id, uint16_t& out)
+    {
+        out = 0;
+
+        void* item = Find(id);
+        if (!item) return false;
+
+        __try
+        {
+            out = static_cast<EconItem*>(item)->definition;
+            return out != 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
     }
 
     bool ReadAttachments(uint64_t id, Attachments::Set& out)
@@ -697,6 +801,97 @@ namespace LootSOCache
             NotifyUpdated(id);
 
         return true;
+    }
+
+    // Reading the position in its own function: AcknowledgeSettledNew holds
+    // objects that may not unwind, so it cannot also carry SEH.
+    static bool ReadInventoryPosition(void* item, uint32_t& out)
+    {
+        __try
+        {
+            out = static_cast<EconItem*>(item)->inventory;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    int AcknowledgeSettledNew(uint64_t graceMs)
+    {
+        // Both bases: an object a build before v7.33 made still carries the
+        // old one until the next projection replaces it.
+        std::vector<uint64_t> current;
+        std::vector<uint64_t> legacy;
+        if (!GetIdsByPrefix(ARMORY_ID_BASE, ARMORY_ID_PREFIX_MASK, current) ||
+            !GetIdsByPrefix(ARMORY_ID_BASE_LEGACY, ARMORY_ID_PREFIX_MASK, legacy))
+            return 0;
+
+        std::vector<uint64_t> ids = std::move(current);
+        ids.insert(ids.end(), legacy.begin(), legacy.end());
+
+        // The id carries the instance's creation time above bit 12
+        // (ArmoryInventory::StableIdFor), so ascending id order is the Armory's
+        // creation order: the last one acknowledged takes the highest position.
+        std::sort(ids.begin(), ids.end());
+
+        const uint64_t now = GetTickCount64();
+        int acknowledged = 0;
+
+        for (const uint64_t id : ids)
+        {
+            void* item = Find(id);
+            if (!item)
+                continue;
+
+            uint32_t position = 0;
+            if (!ReadInventoryPosition(item, position))
+                continue;
+
+            if ((position & NEW_ITEM_FLAG) == 0)
+            {
+                std::lock_guard<std::mutex> lock(g_newSeenMutex);
+                g_newSeen.erase(id);
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_newSeenMutex);
+                const auto seen = g_newSeen.find(id);
+
+                if (seen == g_newSeen.end())
+                {
+                    g_newSeen[id] = now;
+                    continue;
+                }
+
+                // A found-in-crate drop belongs to CS2's reveal page until its
+                // timer has passed: the page is what acknowledges a real
+                // unboxing, not this pass.
+                const uint64_t settleMs =
+                    (position & 0xFFu) == static_cast<uint32_t>(PICKUP_FOUND_IN_CRATE)
+                        ? CRATE_SETTLE_GRACE_MS : graceMs;
+
+                if (now - seen->second < settleMs)
+                    continue;
+            }
+
+            bool wasNew = false;
+            if (!Acknowledge(id, wasNew) || !wasNew)
+                continue;
+
+            ++acknowledged;
+
+            std::lock_guard<std::mutex> lock(g_newSeenMutex);
+            g_newSeen.erase(id);
+        }
+
+        if (acknowledged)
+            Log("[socache] %d new Armory item(s) acknowledged: they take a real inventory position",
+                acknowledged);
+
+        return acknowledged;
     }
 
     // Kept apart from the __try below: a function holding a std::string may not
@@ -945,12 +1140,52 @@ namespace LootSOCache
         return NotifyUpdated(id);
     }
 
+    // The cache's slots, once per session, so an ordering report can be answered
+    // with numbers: how many items there are and which eight sit highest.
+    void LogPositionReport(const NextPositionContext& context)
+    {
+        Log("[positions] %d item(s) in the cache, %d with a slot, slots %u..%u",
+            context.total, context.positioned,
+            context.positioned ? context.lowest : 0u, context.highest);
+
+        for (int i = 0; i < context.used; ++i)
+        {
+            Log("[positions] highest #%d: slot %u def=%u id=%016llX",
+                i + 1, context.rows[i].slot, context.rows[i].def,
+                static_cast<unsigned long long>(context.rows[i].id));
+        }
+    }
+
     uint32_t NextPosition()
     {
-        // Walk existing items, find highest slot number (low 30 bits), return +1.
-        // Simplest correct: use a monotonically increasing counter seeded above 1000.
-        static uint32_t s_next = 1000;
-        return s_next++;
+        NextPositionContext context;
+
+        const bool walked =
+            ForEachItem(ItemTypeCache(LocalInventory()), NextPositionVisitor, &context);
+
+        static bool reported = false;
+        if (!reported)
+        {
+            reported = true;
+            if (walked)
+                LogPositionReport(context);
+            else
+                Log("[positions] the cache could not be walked - no slot report this session");
+        }
+
+        // Lootline's rule is "highest slot in the cache + 1" (game_inventory.cpp
+        // line 1558). That is right for a cache holding only the player's own
+        // items, but a fresh account also carries a default loadout - agents,
+        // gloves, the music kit, the default pistol - numbered by the game, and
+        // on this side those sat above every Armory item. So the Armory numbers
+        // from a base above any slot the game hands out, and above the highest
+        // once it has climbed past that. One million stays inside the 30-bit
+        // position mask and leaves room for a million Armory items.
+        constexpr uint32_t ARMORY_POSITION_BASE = 1000000u;
+
+        const uint32_t afterHighest = context.highest + 1;
+        const uint32_t aboveBase = ARMORY_POSITION_BASE + 1;
+        return afterHighest > aboveBase ? afterHighest : aboveBase;
     }
 
     CreateResult Create(const NewItem& req)
@@ -972,9 +1207,11 @@ namespace LootSOCache
         it->accountId = static_cast<uint32_t>(owner.id & 0xFFFFFFFFull);
         // Lootline's rule: an item added now arrives NEW (its position carries
         // the bit CS2 reads), a re-created one does not.
-        it->inventory = req.asNew ? (NEW_ITEM_FLAG | PICKUP_PURCHASED) : NextPosition();
+        it->inventory = req.pickup > 0
+            ? (NEW_ITEM_FLAG | static_cast<uint32_t>(req.pickup & 0xFF))
+            : NextPosition();
         it->definition = req.definition;
-        it->origin = 0;
+        it->origin = static_cast<uint16_t>(req.origin & 0x1F);
         it->quality = static_cast<uint16_t>(req.quality & 0xF);
         it->level = 1;
         it->rarity = static_cast<uint16_t>(req.rarity & 0xF);
@@ -1161,9 +1398,12 @@ namespace LootSOCache
                 req.definition, text);
         }
 
+        // 4609 is the patch tool: it carries its patch kit in the same
+        // "sticker slot 0 id" attribute a sticker uses, so the same read-back
+        // says whether the card has anything to draw.
         if (req.definition == 1209 || req.definition == 1355 ||
             req.definition == 1349 || req.definition == 1348 ||
-            req.definition == 1314)
+            req.definition == 4609 || req.definition == 1314)
             LogAttachmentIdentity(item, req.definition, req.stickerKit,
                                   req.keychain);
 
@@ -1189,6 +1429,30 @@ namespace LootSOCache
             listener(inv, &owner, item, SO_EVENT_INCREMENTAL);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+        // CS2 fills part of the object while it enters the cache - the same pass
+        // that clears a name written before AddObject. The NEW position is part
+        // of it: without setting it again the item arrives with a plain slot, so
+        // CS2 never raises its new-item popup and the case reveal it belongs to
+        // has no new found-in-crate item to show.
+        if (req.pickup > 0)
+        {
+            uint32_t position = 0;
+
+            if (ReadInventoryPosition(item, position) && (position & NEW_ITEM_FLAG) == 0)
+            {
+                __try
+                {
+                    static_cast<EconItem*>(item)->inventory =
+                        NEW_ITEM_FLAG | static_cast<uint32_t>(req.pickup & 0xFF);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+                Log("[socache] NEW position (pickup %d) restored on %llu after AddObject",
+                    req.pickup, static_cast<unsigned long long>(req.id));
+                NotifyUpdated(req.id);
+            }
+        }
 
         // CS2 fills part of the view while the object enters the cache, which is
         // how a name written before AddObject disappeared. Everything CS2 reads

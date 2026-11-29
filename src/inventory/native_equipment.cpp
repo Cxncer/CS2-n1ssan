@@ -4,6 +4,7 @@
 // them through LoadoutAPI. It never assigns by definition or catalogue ID.
 
 #include "inventory/native_equipment.h"
+#include "config/feature_flags.h"
 #include "diagnostics/armory_status.h"
 
 #include "diagnostics/log.h"
@@ -181,7 +182,9 @@ namespace
                     !ExtractString(assignmentObject, "instanceId", assignment.instanceId))
                     continue;
 
-                if ((assignment.team == "T" || assignment.team == "CT") &&
+                // "noteam" is CS2's team-less loadout (a music kit lives in it).
+                if ((assignment.team == "T" || assignment.team == "CT" ||
+                     assignment.team == "noteam") &&
                     !assignment.slot.empty() && !assignment.instanceId.empty())
                     assignments.push_back(std::move(assignment));
             }
@@ -372,6 +375,38 @@ namespace
             }
         }
 
+        // A music kit is equipped in CS2's team-less "musickit" slot (Lootline
+        // unboxer.cpp:5364, "noteam"), not in a weapon slot, so the definition
+        // loop above never asks about it. It is read once from that slot: without
+        // this the native map had nothing to restore and the kit was not saved
+        // with the loadout.
+        {
+            const std::uint64_t equipped =
+                LoadoutApi::EquippedItemId("noteam", "musickit");
+
+            const auto found = equipped
+                ? std::find_if(items.begin(), items.end(),
+                    [equipped](const ArmoryInventory::ManagedItem& item)
+                    {
+                        return item.id == equipped && item.definition == 1314;
+                    })
+                : items.end();
+
+            if (found != items.end())
+            {
+                Assignment assignment;
+                assignment.team = "noteam";
+                assignment.slot = "musickit";
+                assignment.instanceId = found->instanceId;
+                captured.push_back(std::move(assignment));
+            }
+            else if (equipped)
+            {
+                Log("[native-equipment] musickit slot holds %016llX, which is not an Armory music kit",
+                    static_cast<unsigned long long>(equipped));
+            }
+        }
+
         std::sort(captured.begin(), captured.end(),
             [](const Assignment& a, const Assignment& b)
             {
@@ -483,7 +518,26 @@ namespace
                 continue;
             }
 
-            const char* team = assignment.team == "T" ? "t" : "ct";
+            // Per-subsystem switches: a session with gloves (or agents) off
+            // leaves that slot exactly as CS2 has it.
+            const bool glovesSlot = assignment.slot.find("hands") != std::string::npos;
+            const bool agentSlot = assignment.slot == "agent";
+
+            if ((glovesSlot && !FeatureFlags::Enabled(FeatureFlags::Module::Gloves)) ||
+                (agentSlot && !FeatureFlags::Enabled(FeatureFlags::Module::Agents)))
+            {
+                g_restoreCompleted[i] = true;
+                ++skipped;
+                Log("[native-equipment] %s/%s left alone: that subsystem is off",
+                    assignment.team.c_str(), assignment.slot.c_str());
+                continue;
+            }
+
+            // "noteam" is CS2's team-less loadout: a music kit is restored
+            // through it, exactly as the game equips one.
+            const char* team = assignment.team == "T" ? "t"
+                : assignment.team == "noteam" ? "noteam"
+                : "ct";
 
             // The native call reports "nothing changed" as a failure, so a slot
             // that already holds this exact instance counts as restored. Without
@@ -644,8 +698,10 @@ namespace NativeEquipment
         if (!apiTeam || !nativeSlot)
             return false;
 
-        const bool wantT = apiTeam[0] == 't' || apiTeam[0] == 'T';
-        const char* teamLabel = wantT ? "T" : "CT";
+        const std::string api(apiTeam);
+        const char* teamLabel = api == "noteam" ? "noteam"
+            : (api == "t" || api == "T") ? "T"
+            : "CT";
 
         const auto profile = g_profiles.find(g_activeProfileId);
         if (profile == g_profiles.end())

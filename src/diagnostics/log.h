@@ -16,6 +16,11 @@ void LogFlush();
 // later session can tell a clean close from a crash or a forced kill.
 void LogMarkCleanExit();
 
+// True when the previous session left that marker behind: it crashed, was
+// killed, or is still up. Read once during LogInit, before the marker is
+// rewritten, and used to decide the automatic safe mode.
+bool LogPreviousSessionCrashed();
+
 // Tracing that only runs when N1SSAN_DEBUG=1 is set in the environment.
 // The per-frame tags below ([hud-find], [pw], [apply], [attr-entry],
 // [charm-entity], ...) wrote tens of thousands of lines a session, and the

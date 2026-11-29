@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      # No warnings-as-errors yet: the existing tree has warnings that predate
+      # this job, and a red build from those would only teach people to ignore
+      # it. Turn that on once they are cleared.
+      - name: Build Release x64
+        run: msbuild n1ssan-dll.sln -p:Configuration=Release -p:Platform=x64 -m -v:m -nologo
+
+      - name: Archive build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: n1ssan-dll-release
+          path: |
+            x64/Release/n1ssan-dll.dll
+            x64/Release/n1ssan-dll.pdb
+          if-no-files-found: error

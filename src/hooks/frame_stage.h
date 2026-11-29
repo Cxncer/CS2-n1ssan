@@ -21,3 +21,11 @@ bool InActiveMatch();
 // Names the next game call in the log while a team change is recent, so a crash
 // that leaves no dump still names the call it died in. Silent otherwise.
 void TraceSwitch(const char* what);
+
+// The Armory's inventory work (item creation, equipment, attachments, tools),
+// run from panorama's frame the way Lootline runs GameTick (hooks.cpp:656), not
+// from inside the client's net-update callback.
+void ArmoryMainThreadTick();
+
+// Phase 7, from the same frame: it drives CS2's copy of Steam's networking.
+void OnlineMainThreadTick();

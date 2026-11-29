@@ -452,6 +452,12 @@ namespace
 
     int SendTo(std::uint64_t steamId, const std::vector<std::uint8_t>& packet)
     {
+        // Relay only from the first packet that actually goes to a peer: the
+        // setting is global to CS2's networking library, so it is not imposed on
+        // a game that has no session of ours yet.
+        if (!g_relaySet)
+            SetRelayOnly(true);
+
         Identity to{};
         to.type = IDENTITY_STEAMID;
         to.size = 8;
@@ -1046,6 +1052,30 @@ namespace
 
         if (g_steam.otherMessages)
             ReceiveFrom(g_steam.otherMessages, now);
+    }
+
+    // The Steam client's copy of the interface, and never CS2's in-process one.
+    //
+    // ResolveSteam puts CS2's copy in `messages` when it finds one (that is where
+    // other players' P2P sessions actually reach us) and moves the client's copy
+    // to `otherMessages`. Outside a match only the client's copy may be read:
+    // CS2's copy is the game's live connection path, and entering it while the
+    // game is still opening its connections is the fault this module was blamed
+    // for (networksystem.dll+0x4C5B4, read of null+0x368, called out of
+    // steamnetworkingsockets.dll) - still firing on the v7.35 session at 00:59,
+    // at the main menu, with no match ever seen. Nothing of ours can be waiting
+    // there before a match: a peer is only known inside one.
+    void ReceiveFromClient(ULONGLONG now)
+    {
+        if (g_steam.inProcess)
+        {
+            if (g_steam.otherMessages)
+                ReceiveFrom(g_steam.otherMessages, now);
+
+            return;
+        }
+
+        ReceiveFrom(g_steam.messages, now);
     }
 
     // Ours out: a hello to every player here (once, then every 30 s), ours to
@@ -1711,7 +1741,16 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
     if (!g_active && steam)
     {
         g_active = true;
-        SetRelayOnly(true);
+        // Not SetRelayOnly(true) here any more. That writes CONFIG_ICE_ENABLE
+        // into CS2's *own* copy of Steam's networking (steamnetworkingsockets.dll)
+        // and the setting is global: it applies to every socket that library
+        // holds, the game's Game Coordinator connection included. Doing it the
+        // moment this module turns on - which is at the main menu, while CS2 is
+        // still opening that connection - is what CS2's networking code was doing
+        // when it faulted at the first injection (networksystem.dll+0x4C5B4,
+        // read of null+0x368, called from steamnetworkingsockets.dll). It is set
+        // on the first packet that actually goes to a peer instead, which never
+        // happens before a match.
         Log("[online] on (Phase 7: other n1ssan players' guns, knives, gloves "
             "and agents are painted on your screen only)");
     }
@@ -1730,7 +1769,7 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
             peer.here = false;
         }
 
-        Receive(now);
+        ReceiveFromClient(now);
         SetStatus("On - waiting for a match");
         return;
     }

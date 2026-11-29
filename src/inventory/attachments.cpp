@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -47,8 +48,14 @@ namespace Attachments
         constexpr uint64_t SETTLE_MS = 400;
         constexpr int MAX_KIT = 1000000;
 
-        bool  g_ready = false;
-        bool  g_attempted = false;
+        // Read and written from the render thread, the inventory thread and the
+        // Bridge worker at once. The name table used to be filled by whichever
+        // of them called Initialize first, unguarded: a rehash under another
+        // thread's NameOk() lookup read a freed bucket and took the game down on
+        // the first frames after injection (n1ssan-dll!Attachments::Initialize).
+        std::recursive_mutex g_namesMutex;
+        std::atomic<bool> g_ready{ false };
+        std::atomic<bool> g_attempted{ false };
         char  g_lastError[160]{};
         // Attribute definitions resolvable by name. Optional ones (a sticker's
         // schema, a charm's sealed sticker or highlight) are written only when
@@ -82,6 +89,7 @@ namespace Attachments
 
         bool NameOk(const char* name)
         {
+            std::lock_guard<std::recursive_mutex> lock(g_namesMutex);
             const auto found = g_names.find(name);
             return found != g_names.end() && found->second;
         }
@@ -236,6 +244,13 @@ namespace Attachments
         struct Record
         {
             uint64_t    seq = 0;
+            // A container opening is not an attachment observation: it reports a
+            // case and a key spent and the drop the runtime made.
+            bool        containerOpen = false;
+            ContainerOpen container;
+            // A tool spent without an attachment observation: the Bridge takes
+            // one unit of the instance off the profile.
+            bool        toolConsumed = false;
             std::string instanceId;
             uint64_t    itemId = 0;
             Set         set;
@@ -243,6 +258,7 @@ namespace Attachments
             std::string observedAt;
             std::string consumedToolInstanceId;
             bool        consumedCharm = false;
+            bool        consumedPatch = false;
             int         sourceStickerSlot = -1;
         };
 
@@ -439,6 +455,52 @@ namespace Attachments
             for (size_t i = 0; i < g_records.size(); ++i)
             {
                 const Record& record = g_records[i];
+
+                if (record.toolConsumed)
+                {
+                    char head[192];
+                    std::snprintf(head, sizeof(head),
+                        "    {\"seq\":%llu,\"kind\":\"tool_consumed\",\"complete\":true,"
+                        "\"observedAt\":",
+                        static_cast<unsigned long long>(record.seq));
+                    json += head;
+                    json += JsonString(record.observedAt);
+                    json += ",\"instanceId\":" + JsonString(record.instanceId);
+                    json += i + 1 == g_records.size() ? "}\n" : "},\n";
+                    continue;
+                }
+
+                if (record.containerOpen)
+                {
+                    const ContainerOpen& open = record.container;
+                    char head[320];
+                    std::snprintf(head, sizeof(head),
+                        "    {\"seq\":%llu,\"kind\":\"container_open\",\"complete\":true,"
+                        "\"observedAt\":",
+                        static_cast<unsigned long long>(record.seq));
+                    json += head;
+                    json += JsonString(record.observedAt);
+
+                    char body[768];
+                    std::snprintf(body, sizeof(body),
+                        ",\"container\":{\"caseInstanceId\":%s,\"keyInstanceId\":%s,"
+                        "\"dropInstanceId\":%s,\"definition\":%d,\"paintKit\":%d,"
+                        "\"rarity\":%d,\"quality\":%d,\"float\":%.9g,\"seed\":%d,"
+                        "\"statTrak\":%s,\"souvenir\":%s,\"createdAt\":%s,"
+                        "\"tradableAfter\":%s}",
+                        JsonString(open.caseInstanceId).c_str(),
+                        JsonString(open.keyInstanceId).c_str(),
+                        JsonString(open.dropInstanceId).c_str(),
+                        open.definition, open.paintKit, open.rarity, open.quality, open.wear,
+                        open.seed, open.statTrak ? "true" : "false",
+                        open.souvenir ? "true" : "false",
+                        JsonString(open.createdAt).c_str(),
+                        JsonString(open.tradableAfter).c_str());
+                    json += body;
+                    json += i + 1 == g_records.size() ? "}\n" : "},\n";
+                    continue;
+                }
+
                 char head[192];
                 std::snprintf(head, sizeof(head),
                     "    {\"seq\":%llu,\"projectedItemId\":\"%llu\","
@@ -453,7 +515,9 @@ namespace Attachments
                     json += ",\"consumedToolInstanceId\":" + JsonString(record.consumedToolInstanceId);
                     json += record.consumedCharm
                         ? ",\"consumedToolKind\":\"charm\""
-                        : ",\"consumedToolKind\":\"sticker\"";
+                        : record.consumedPatch
+                            ? ",\"consumedToolKind\":\"patch\""
+                            : ",\"consumedToolKind\":\"sticker\"";
                 }
                 json += ",\"attachments\":";
                 AppendSetJson(json, record);
@@ -524,9 +588,13 @@ namespace Attachments
 
     bool Initialize()
     {
-        if (g_ready) return true;
-        if (g_attempted) return false;
-        g_attempted = true;
+        // One caller at a time: every write to the name table below happens with
+        // this held, so a second thread either waits or sees the finished state.
+        std::lock_guard<std::recursive_mutex> lock(g_namesMutex);
+
+        if (g_ready.load()) return true;
+        if (g_attempted.load()) return false;
+        g_attempted.store(true);
 
         // Required: without these nothing can be written or read back.
         static const char* kRequiredCharm[] = {
@@ -580,7 +648,7 @@ namespace Attachments
 
         if (!anyResolved)
         {
-            g_attempted = false;
+            g_attempted.store(false);
             std::snprintf(g_lastError, sizeof(g_lastError), "schema not ready");
             return false;
         }
@@ -593,7 +661,7 @@ namespace Attachments
             return false;
         }
 
-        g_ready = true;
+        g_ready.store(true);
         Log("[attach] sticker and charm attributes resolved (6 sticker slots, 1 charm)%s",
             NameOk("keychain slot 0 sticker") ? "" : " (optional charm attributes missing)");
         return true;
@@ -601,7 +669,7 @@ namespace Attachments
 
     bool Ready()
     {
-        return g_ready;
+        return g_ready.load();
     }
 
     const char* LastError()
@@ -1160,7 +1228,8 @@ namespace Attachments
         const char* sourceToolInstanceId,
         bool charm,
         int stickerSlot,
-        bool sourceToolConsumed)
+        bool sourceToolConsumed,
+        bool patch)
     {
         if (!itemId) return;
 
@@ -1202,6 +1271,7 @@ namespace Attachments
         record.stableMs = SETTLE_MS;
         record.observedAt = IsoNow();
         record.consumedCharm = charm;
+        record.consumedPatch = patch;
         record.sourceStickerSlot = charm ? -1 : stickerSlot;
         if (sourceToolConsumed && sourceToolInstanceId && *sourceToolInstanceId)
             record.consumedToolInstanceId = sourceToolInstanceId;
@@ -1218,6 +1288,66 @@ namespace Attachments
             static_cast<unsigned long long>(itemId),
             record.consumedToolInstanceId.empty() ? "none" : record.consumedToolInstanceId.c_str(),
             record.consumedToolInstanceId.empty() ? 0 : 1,
+            written ? "written" : "write failed");
+    }
+
+    void RecordContainerOpen(const ContainerOpen& open)
+    {
+        if (open.dropInstanceId.empty()) return;
+
+        std::string profileId;
+        int revision = 0;
+        if (!ArmoryInventory::SessionInfo(profileId, revision) || profileId.empty())
+        {
+            Log("[use-tool] container report skipped: the Armory session is unavailable");
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        DropAcked();
+        if (g_seq < g_lastAck) g_seq = g_lastAck;
+
+        Record record;
+        record.seq = ++g_seq;
+        record.containerOpen = true;
+        record.container = open;
+        record.observedAt = IsoNow();
+        g_records.push_back(record);
+
+        const bool written = WriteDetectionFile(profileId, revision);
+        Log("[use-tool] container report: case=%s key=%s drop=%s (def %d paint %d) %s",
+            open.caseInstanceId.empty() ? "none" : open.caseInstanceId.c_str(),
+            open.keyInstanceId.empty() ? "none" : open.keyInstanceId.c_str(),
+            open.dropInstanceId.c_str(), open.definition, open.paintKit,
+            written ? "written" : "write failed");
+    }
+
+    void RecordToolConsumed(const std::string& instanceId)
+    {
+        if (instanceId.empty()) return;
+
+        std::string profileId;
+        int revision = 0;
+        if (!ArmoryInventory::SessionInfo(profileId, revision) || profileId.empty())
+        {
+            Log("[tools] tool consumption for %s not reported: no Armory session",
+                instanceId.c_str());
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        DropAcked();
+        if (g_seq < g_lastAck) g_seq = g_lastAck;
+
+        Record record;
+        record.seq = ++g_seq;
+        record.toolConsumed = true;
+        record.instanceId = instanceId;
+        record.observedAt = IsoNow();
+        g_records.push_back(record);
+
+        const bool written = WriteDetectionFile(profileId, revision);
+        Log("[tools] tool %s reported as spent: %s", instanceId.c_str(),
             written ? "written" : "write failed");
     }
 

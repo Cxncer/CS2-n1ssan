@@ -14,6 +14,8 @@
 //   - AutoOffsets: runtime-resolved addresses preferred over hardcoded RVAs
 
 #include "hooks/frame_stage.h"
+#include "config/feature_flags.h"
+#include "diagnostics/selftest.h"
 #include "sdk/entities.h"
 #include "sdk/functions.h"
 #include "sdk/handles.h"
@@ -38,6 +40,7 @@
 #include "inventory/attachments.h"
 #include "inventory/charm.h"
 #include "inventory/native_apply.h"
+#include "inventory/loot_socache.h"
 #include "inventory/tools.h"
 #include "inventory/runtime_mode.h"
 #include "online/online.h"
@@ -186,6 +189,37 @@ static constexpr uint64_t APPLY_PASS_BUDGET_EAGER_MS = 15;
 static constexpr uint64_t SKIN_APPLY_EAGER_INTERVAL_MS = 200;
 static uint64_t g_eagerUntilMs = 0;
 static uint64_t g_deadSinceMs = 0;
+
+// A spawn does not start the sweep on its own frame any more.
+//
+// Lootline's WatchSpawn (unboxer.cpp:6205) only records the spawn it sees and
+// schedules its reapply for later - `g_spawnReapplyMs[] = { 600 }`
+// (unboxer.cpp:6132), configurable, up to eight times. The pass that writes the
+// weapons is an ordinary one, run from panorama's frame. Writing every weapon on
+// the exact frame the pawn comes back is the pass that landed on CS2 tearing the
+// previous round down: the 2026-11-27/28 sessions all end on
+// "[apply-eager] respawn: full sweep for the new round" and then die in
+// panorama.dll, a few frames into the new round.
+static constexpr uint64_t SPAWN_REAPPLY_DELAY_MS = 600;
+static uint64_t g_spawnReapplyAtMs = 0;
+
+// Published by the frame-stage hook for the main-thread tick: the Armory's own
+// inventory work is allowed in the menus only, never around a death and never
+// while the next round is loading.
+static std::atomic_bool g_armoryWorkAllowed{ false };
+static std::atomic<uintptr_t> g_onlinePawn{ 0 };
+static std::atomic_bool g_onlineInMatch{ false };
+
+// How long after the first frame-stage call the Armory's inventory work waits.
+//
+// The 2026-11-28 20:46 session (v7.25) died in CS2's own per-frame network
+// update (networksystem.dll+0x4C5B4, a null read at +0x368, called out of
+// engine2.dll) while the first adoption was handing the inventory its 190
+// items; the v7.13 note in tools.cpp is the same failure from SO_UPDATED
+// writes during a load. Nothing of ours touches the inventory until the client
+// has been up this long.
+static constexpr uint64_t ARMORY_SETTLE_AFTER_INJECTION_MS = 20000;
+static uint64_t g_firstFrameMs = 0;
 
 // ---- matchdetect state (verbatim) ----
 typedef void(__fastcall* Fsn_t)(void* client, int stage);
@@ -473,6 +507,15 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate);
 // ---- FSN detour ----
 static void __fastcall FsnDetour(void* pClient, int stage)
 {
+    // The injection's own clock: the Armory's inventory work is held back from
+    // it (ARMORY_SETTLE_AFTER_INJECTION_MS).
+    if (g_firstFrameMs == 0)
+    {
+        g_firstFrameMs = NowMs();
+        Log("[armory] first frame-stage call: inventory work held for %llu ms",
+            static_cast<unsigned long long>(ARMORY_SETTLE_AFTER_INJECTION_MS));
+    }
+
     // Publishes the Armory slot states for the UI. Throttled internally and
     // cheap when nothing changed.
     ArmoryStatus::Tick();
@@ -586,25 +629,16 @@ static void __fastcall FsnDetour(void* pClient, int stage)
         // Tick, so calling it on every stage-7 call costs a check per frame. It
         // does not write any item view yet: it keeps the peer table and the
         // Steam sessions, which the next slice applies from.
-        if (Online::Enabled())
-        {
-            __try
-            {
-                Online::Tick(MatchdetectGetPawn(),
-                             g_matchState == MatchState::IN_MATCH);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                static uint64_t lastOnlineFaultMs = 0;
-                const uint64_t faultNow = NowMs();
+        // Phase 7's state only. Its tick calls into CS2's own copy of Steam's
+        // networking, and this callback runs in the middle of the client's
+        // net-update work - the wrong place to re-enter the networking system.
+        // It runs from panorama's frame instead (OnlineMainThreadTick).
+        g_onlinePawn.store(MatchdetectGetPawn(), std::memory_order_relaxed);
+        g_onlineInMatch.store(g_matchState == MatchState::IN_MATCH,
+                              std::memory_order_relaxed);
 
-                if (faultNow - lastOnlineFaultMs >= 5000)
-                {
-                    lastOnlineFaultMs = faultNow;
-                    Log("[online] tick faulted; the next frame retries");
-                }
-            }
-        }
+        if (!NativeApply::RunFrameHooked())
+            OnlineMainThreadTick();
     }
 
     // Preserve exactly one original FrameStageNotify call.
@@ -802,9 +836,11 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
         {
             if (pawnIsAlive != 0 && lastAlive == 0)
             {
-                g_eagerUntilMs = now + EAGER_WINDOW_MS;
+                // Scheduled, not run here: see SPAWN_REAPPLY_DELAY_MS.
+                g_spawnReapplyAtMs = now + SPAWN_REAPPLY_DELAY_MS;
                 g_deathSettleUntilMs = now + DEATH_SETTLE_MS;
-                Log("[apply-eager] respawn: full sweep for the new round");
+                Log("[apply-eager] respawn: full sweep scheduled %llu ms after the spawn",
+                    static_cast<unsigned long long>(SPAWN_REAPPLY_DELAY_MS));
             }
 
             lastAlive = pawnIsAlive;
@@ -835,7 +871,9 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
             InvalidateWeaponModelCache();
             g_lastModelCachePawn = pawn;
             g_lastApplyMs = 0;
-            g_eagerUntilMs = g_eagerUntilMs > now ? g_eagerUntilMs : now + EAGER_WINDOW_MS;
+            // A new pawn is a new round as well: the sweep waits for the game to
+            // finish building what it is building.
+            g_spawnReapplyAtMs = now + SPAWN_REAPPLY_DELAY_MS;
 
             // A new pawn is a new round, a new match or a map load - not a team
             // switch. Forgetting the last team here is what keeps the first
@@ -862,7 +900,7 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
     {
         g_matchState = MatchState::IN_MATCH;
         g_lastApplyMs = 0;
-        g_eagerUntilMs = now + EAGER_WINDOW_MS;
+        g_spawnReapplyAtMs = now + SPAWN_REAPPLY_DELAY_MS;
 
         // Joined a match: whatever team was seen in the menu or the previous
         // map is not a switch that CS2 has to settle for.
@@ -971,28 +1009,59 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
         }
     }
 
-    if (!inMatch && !deadButStillInMatch &&
-        runtimeMode == RuntimeMode::Armory && !deathSettling)
+    // The Armory's own inventory work no longer runs from here. Lootline keeps
+    // FrameStageNotify for entity writes and does every inventory job in
+    // `Unboxer::GameTick()`, on panorama's frame (hooks.cpp:656-664). Creating
+    // items from inside this callback means changing the shared object cache
+    // while the client is in the middle of its own net-update work: the
+    // 2026-11-28 20:17 session created 190 items in that window and CS2's
+    // networking code faulted a few seconds later.
+    const bool settled =
+        g_firstFrameMs != 0 &&
+        now - g_firstFrameMs >= ARMORY_SETTLE_AFTER_INJECTION_MS;
+
+    g_armoryWorkAllowed.store(
+        !inMatch && !deadButStillInMatch && !deathSettling && settled &&
+            runtimeMode == RuntimeMode::Armory &&
+            FeatureFlags::Enabled(FeatureFlags::Module::Inventory),
+        std::memory_order_relaxed);
+
+    if (settled)
     {
-        // This block runs on every frame the game calls us, and it reads every
-        // managed item and its view. The inventory screen opened on a background
-        // map therefore paid for that read sixty times a second, which is the
-        // stutter in the inventory. Four passes a second are indistinguishable
-        // in the UI and cost a fraction of it.
-        static uint64_t lastArmoryPassMs = 0;
+        static bool loggedSettled = false;
 
-        if (now - lastArmoryPassMs >= 1000)
+        if (!loggedSettled)
         {
-            lastArmoryPassMs = now;
-
-            if (ArmoryInventory::HasPending())
-                ArmoryInventory::AdoptPending();
-            NativeEquipment::Tick();
-            Attachments::ObserveAndPersist();
-            NativeApply::Tick();
-            Tools::Tick();
+            loggedSettled = true;
+            Log("[armory-inventory] client settled %llu ms after injection: the inventory pass may run",
+                static_cast<unsigned long long>(now - g_firstFrameMs));
         }
     }
+
+    // What is left here is the tool hook's own maintenance, and it is also what
+    // installs the panorama frame hook: without it nothing would ever run the
+    // tick below. Once a second, as before.
+    {
+        // Same window it had before this split: the menus, never around a death
+        // and never in a match.
+        static uint64_t lastNativeApplyTickMs = 0;
+
+        const bool menuWindow =
+            !inMatch && !deadButStillInMatch && !deathSettling &&
+            runtimeMode == RuntimeMode::Armory;
+
+        if (menuWindow && now - lastNativeApplyTickMs >= 1000)
+        {
+            lastNativeApplyTickMs = now;
+            NativeApply::Tick();
+        }
+    }
+
+    // Lootline's fallback (hooks.cpp:808: `!TryInstallUiRunFrame()`): until
+    // panorama's frame is hooked, the work runs from here instead, so a broken
+    // signature never stalls the inventory for a whole session.
+    if (!NativeApply::RunFrameHooked())
+        ArmoryMainThreadTick();
 
     // Keep the sources isolated while allowing Armory's currently equipped
     // native inventory item to pass through the same entity apply pipeline.
@@ -1101,6 +1170,7 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
             // spending it on weapons that are being destroyed, and leave a line
             // so a crash report shows the pass was in its dead state.
             g_eagerUntilMs = 0;
+            g_spawnReapplyAtMs = 0;
 
             Log("[death] pawn died - pass falls back to the held weapon");
         }
@@ -1116,6 +1186,40 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
     // ---- IN_MATCH: Phase C apply cadence ----
     // An eager window runs on every frame the game calls us; while dead the pass
     // runs slowly, because nothing on the death camera is in a hurry.
+    // The scheduled post-spawn sweep, 600 ms after the spawn: the round's
+    // weapons exist by then, and nothing is written in the frame that made them.
+    if (g_spawnReapplyAtMs != 0 && now >= g_spawnReapplyAtMs)
+    {
+        g_spawnReapplyAtMs = 0;
+        g_eagerUntilMs = now + EAGER_WINDOW_MS;
+        g_lastApplyMs = 0;
+
+        // The pawn is the same entity it was before the death, but CS2 rebuilt
+        // the round's models and the viewmodel. The material cache still says
+        // "built", so the sweep would write nothing and the gun would keep CS2's
+        // own material until it was bought again - the "skin only shows after a
+        // re-buy" report. Dropping the cache makes the sweep rebuild every
+        // material against the models that exist now.
+        InvalidateWeaponModelCache();
+
+        Log("[apply-eager] spawn reapply: full sweep for the new round (model cache dropped)");
+    }
+
+    // The apply pass is the "skins" subsystem: off means the guns keep what
+    // CS2 gave them this round, which is the cheapest way to bisect a crash.
+    if (!FeatureFlags::Enabled(FeatureFlags::Module::Skins))
+    {
+        static bool loggedSkinsOff = false;
+
+        if (!loggedSkinsOff)
+        {
+            loggedSkinsOff = true;
+            Log("[apply] skins are off in n1ssan-modules.json - the apply pass does not run");
+        }
+
+        return;
+    }
+
     const bool eager = !pawnDead && now < g_eagerUntilMs;
 
     uint64_t applyIntervalMs = SKIN_APPLY_INTERVAL_MS;
@@ -1547,4 +1651,65 @@ bool InstallFSNHook()
     g_hookTarget = vt + VT_SOURCE2CLIENT_FSN * 8;
     Log("[fsn] hooked (vtable overwrite)");
     return true;
+}
+
+// ---- the Armory's main-thread work: panorama's frame, not a frame stage ----
+//
+// Lootline runs every inventory job from `Unboxer::GameTick()`, called on
+// panorama's `CUIEngine::RunFrame` (hooks.cpp:656), and keeps FrameStageNotify
+// for entity writes only (hooks.cpp:748). Same order here.
+void ArmoryMainThreadTick()
+{
+    if (!g_armoryWorkAllowed.load(std::memory_order_relaxed))
+        return;
+
+    static uint64_t lastArmoryPassMs = 0;
+    const uint64_t now = NowMs();
+
+    if (lastArmoryPassMs != 0 && now - lastArmoryPassMs < 1000)
+        return;
+
+    lastArmoryPassMs = now;
+
+    // Lootline's gate: GameTick returns until GameInv::InventoryReady()
+    // (unboxer.cpp:6572) - the shared object cache has no economy item type
+    // cache yet, so nothing is created and nothing is read.
+    if (!LootSOCache::InventoryReady())
+        return;
+
+    // A pass the Launcher asked for (tools\\run-selftest.ps1 drops the request
+    // file): proves the pipeline in the running client instead of in a report.
+    SelfTest::Tick();
+
+    if (ArmoryInventory::HasPending())
+        ArmoryInventory::AdoptPending();
+
+    NativeEquipment::Tick();
+    Attachments::ObserveAndPersist();
+    Tools::Tick();
+}
+
+// Phase 7 on the same thread: its tick drives CS2's copy of Steam's networking,
+// which must not be entered from inside the client's net-update callback.
+void OnlineMainThreadTick()
+{
+    if (!Online::Enabled() || !FeatureFlags::Enabled(FeatureFlags::Module::Online))
+        return;
+
+    __try
+    {
+        Online::Tick(g_onlinePawn.load(std::memory_order_relaxed),
+                     g_onlineInMatch.load(std::memory_order_relaxed));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        static uint64_t lastOnlineFaultMs = 0;
+        const uint64_t faultNow = NowMs();
+
+        if (faultNow - lastOnlineFaultMs >= 5000)
+        {
+            lastOnlineFaultMs = faultNow;
+            Log("[online] tick faulted; the next frame retries");
+        }
+    }
 }

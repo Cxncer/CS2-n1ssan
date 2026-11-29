@@ -152,6 +152,7 @@
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="src\config\auto_offsets.cpp" />
+    <ClCompile Include="src\config\feature_flags.cpp" />
     <ClCompile Include="src\config\offsets.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
@@ -160,6 +161,7 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="src\diagnostics\selftest.cpp" />
     <ClCompile Include="src\diagnostics\log.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
@@ -185,6 +187,7 @@
     <ClCompile Include="src\inventory\auto_accept.cpp" />
     <ClCompile Include="src\inventory\native_apply.cpp" />
     <ClCompile Include="src\inventory\native_equipment.cpp" />
+    <ClCompile Include="src\inventory\containers.cpp" />
     <ClCompile Include="src\inventory\tools.cpp" />
     <ClCompile Include="src\inventory\hde64.c" />
     <ClCompile Include="src\inventory\runtime_mode.cpp" />
@@ -274,6 +277,7 @@
     <ClInclude Include="src\skin\gloves.h" />
     <ClInclude Include="src\inventory\loadout_api.h" />
     <ClInclude Include="src\inventory\native_equipment.h" />
+    <ClInclude Include="src\inventory\containers.h" />
     <ClInclude Include="src\inventory\tools.h" />
     <ClInclude Include="src\skin\agents.h" />
     <ClInclude Include="src\skin\glove_model_refresh.h" />

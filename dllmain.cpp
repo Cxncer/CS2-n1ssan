@@ -8,6 +8,8 @@
 #include <string>
 
 #include "diagnostics/log.h"
+#include "diagnostics/selftest.h"
+#include "config/feature_flags.h"
 #include "inventory/loadout.h"
 #include "config/offsets.h"
 #include "sdk/functions.h"
@@ -146,30 +148,37 @@ static DWORD WINAPI RuntimeModeActivationThread(LPVOID)
 // record instead of only failing later, mid-apply.
 static char g_signatureHealth[40] = "signatures=0/0";
 
-static void LogSignatureHealth()
+// Required = the core apply path; without any one of them the runtime writes
+// half a paint and leaves the client in a state nobody can debug. Optional =
+// a subsystem that already degrades on its own (gloves, agents, the knife).
+// Returns the first missing required signature, or null when the build is one
+// this DLL knows, so the caller can refuse to hook anything at all.
+static const char* LogSignatureHealth()
 {
     struct Signature
     {
         const char* name;
         const void*  address;
+        bool        required;
     };
 
     const Signature signatures[] = {
-        { "BuildModernSkin",           reinterpret_cast<const void*>(pBuildModernSkin) },
-        { "SetMeshGroupMask",          reinterpret_cast<const void*>(pSetMeshGroupMask) },
-        { "RegenerateSkins",           reinterpret_cast<const void*>(pRegenerateSkins) },
-        { "ReleaseCompositeMaterials", reinterpret_cast<const void*>(pReleaseCompositeMaterials) },
-        { "GloveCreatePaintKit",       reinterpret_cast<const void*>(pGloveCreatePaintKit) },
-        { "GloveSetBodyGroup",         reinterpret_cast<const void*>(pGloveSetBodyGroup) },
-        { "AgentSetModel",             reinterpret_cast<const void*>(pAgentSetModel) },
-        { "KnifeUpdateSubclass",       reinterpret_cast<const void*>(pKnifeUpdateSubclass) },
-        { "MemAlloc",                  reinterpret_cast<const void*>(pMemAlloc) },
-        { "MemFree",                   reinterpret_cast<const void*>(pMemFree) },
-        { "InvalidateDescription",     reinterpret_cast<const void*>(pInvalidateDescription) },
+        { "BuildModernSkin",           reinterpret_cast<const void*>(pBuildModernSkin), true },
+        { "SetMeshGroupMask",          reinterpret_cast<const void*>(pSetMeshGroupMask), true },
+        { "RegenerateSkins",           reinterpret_cast<const void*>(pRegenerateSkins), true },
+        { "ReleaseCompositeMaterials", reinterpret_cast<const void*>(pReleaseCompositeMaterials), true },
+        { "GloveCreatePaintKit",       reinterpret_cast<const void*>(pGloveCreatePaintKit), false },
+        { "GloveSetBodyGroup",         reinterpret_cast<const void*>(pGloveSetBodyGroup), false },
+        { "AgentSetModel",             reinterpret_cast<const void*>(pAgentSetModel), false },
+        { "KnifeUpdateSubclass",       reinterpret_cast<const void*>(pKnifeUpdateSubclass), false },
+        { "MemAlloc",                  reinterpret_cast<const void*>(pMemAlloc), true },
+        { "MemFree",                   reinterpret_cast<const void*>(pMemFree), true },
+        { "InvalidateDescription",     reinterpret_cast<const void*>(pInvalidateDescription), true },
     };
 
     const int total = static_cast<int>(sizeof(signatures) / sizeof(signatures[0]));
     int resolved = 0;
+    const char* missingRequired = nullptr;
 
     for (const Signature& signature : signatures)
     {
@@ -179,13 +188,19 @@ static void LogSignatureHealth()
             continue;
         }
 
-        Log("[health] signature missing: %s", signature.name);
+        Log("[health] signature missing%s: %s",
+            signature.required ? " (required)" : " (optional subsystem)",
+            signature.name);
+
+        if (signature.required && !missingRequired)
+            missingRequired = signature.name;
     }
 
     sprintf_s(g_signatureHealth, sizeof(g_signatureHealth),
         "signatures=%d/%d", resolved, total);
 
     Log("[health] %s", g_signatureHealth);
+    return missingRequired;
 }
 
 // ---- Initialization worker ----
@@ -235,6 +250,12 @@ static DWORD WINAPI InjectThread(LPVOID)
     g_bridgeDirectory = bridgeDirectory;
     RuntimeModeState::StartWatcher(bridgeDirectory);
 
+    // Per-subsystem kill switches and the automatic safe mode, decided before
+    // a single hook is installed: a session that follows a crash starts with
+    // everything that writes to CS2 turned off.
+    FeatureFlags::Load(bridgeDirectory);
+    SelfTest::Initialize(StatusDirectoryPath());
+
     // Injection readiness is mode-neutral. DOMINATE selects the runtime only
     // after this DLL has installed its hooks and reported READY.
     const bool loadoutMode = false;
@@ -251,12 +272,26 @@ static DWORD WINAPI InjectThread(LPVOID)
     if (!ResolveFunctions())
     {
         Log("[fatal] function resolution failed");
-        LogSignatureHealth();
+        (void)LogSignatureHealth();
         LogStatus("FAILED", "function_resolution_failed", "E_FUNCTION_RESOLUTION");
         return 0;
     }
 
-    LogSignatureHealth();
+    const char* staleSignature = LogSignatureHealth();
+
+    // Preflight: nothing has been hooked yet. A build that is missing a
+    // signature the apply path needs stops here, with a status record a
+    // Launcher can read and a log line that names the signature - instead of
+    // anchoring half a runtime into the client and crashing it mid-match.
+    if (staleSignature)
+    {
+        char reason[160]{};
+        sprintf_s(reason, sizeof(reason), "signature=%s", staleSignature);
+        Log("[preflight] %s did not resolve: this is not a CS2 build this DLL knows; nothing was hooked",
+            staleSignature);
+        LogStatus("FAILED", reason, "E_SIGNATURES_STALE");
+        return 0;
+    }
 
     const bool glovePaintKitReady = GlovePaintKitSchema::Initialize();
     const bool gloveSchemaReady = GlovesSchema::Initialize("client.dll");

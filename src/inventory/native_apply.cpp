@@ -27,10 +27,12 @@
 #include "inventory/hde64.h"
 
 #include "diagnostics/log.h"
+#include "hooks/frame_stage.h"
 #include "hooks/local_spray.h"
 #include "hooks/minhook_dynamic.h"
 #include "inventory/armory_inventory.h"
 #include "inventory/attachments.h"
+#include "inventory/containers.h"
 #include "inventory/loot_patterns.h"
 #include "inventory/loot_socache.h"
 #include "inventory/runtime_mode.h"
@@ -46,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <vector>
 
@@ -55,25 +58,53 @@ namespace NativeApply
     {
         constexpr uint16_t DEF_STICKER = 1209;    // "Sticker" items the Armory projects
         constexpr uint16_t DEF_KEYCHAIN = 1355;   // "Charm" items the Armory projects
+        // Every patch is the one #CSGO_Tool_Patch; which patch it is lives in
+        // the same "sticker slot 0 id" a sticker uses (Lootline: NewItem.stickerKit
+        // "stickers / patches / graffiti"). Applied to an agent, a patch is
+        // stored in one of that agent's three sticker slots.
+        constexpr uint16_t DEF_PATCH = 4609;
 
         // CMsgGCItemCustomizationNotification types plus the names CS2's
         // Panorama handler knows them by.
         constexpr int NOTIFICATION_STICKER_APPLY = 1086;    // "sticker_apply"
         constexpr int NOTIFICATION_KEYCHAIN_APPLY = 1091;   // "keychain_apply"
+        constexpr int NOTIFICATION_PATCH_APPLY = 1090;      // "patch_apply"
+        // The scrape / take-off answers. A sticker that is scraped away and a
+        // patch that is pulled off are different popups, and each waits for its
+        // own name (Lootline unboxer.cpp:67-69).
+        constexpr int NOTIFICATION_STICKER_REMOVE = 1053;   // "sticker_remove"
+        constexpr int NOTIFICATION_PATCH_REMOVE = 1089;     // "patch_remove"
+        // items_game: max_num_patches = 3. An agent has three patch slots, and
+        // CS2 numbers them in the same "sticker slot N id" attributes.
+        constexpr int PATCH_SLOTS = 3;
 
         constexpr uint64_t RETRY_INTERVAL_MS = 2000;
         constexpr int MAX_ATTEMPTS = 60;
         // The popup closes its own "applying" step first; the item follows a
         // moment later, like the Game Coordinator's answer does.
         constexpr uint64_t APPLY_DELAY_MS = 250;
+        // A case open: the reel starts as soon as the Unlock button is pressed,
+        // and a real Game Coordinator answer takes about this long (Lootline's
+        // OPEN_RESULT_DELAY_MS, unboxer.cpp:50).
+        constexpr uint64_t OPEN_RESULT_DELAY_MS = 700;
+        // "crate_unlock": the notification CS2's case popup waits for. Without
+        // it the reel spins for ever, exactly like the patch popup did.
+        constexpr int NOTIFICATION_UNLOCK_CRATE = 1007;
+        // CS2's item origin for a case drop.
+        constexpr int ORIGIN_FOUND_IN_CRATE = 8;
 
         using ScriptFn = void(__fastcall*)(void* api, const char* toolId, const char* itemId);
+        // InventoryAPI.WearItemSticker(itemId, slot, wear): CS2's scraping and
+        // its "take the sticker off". 0-100 scrapes the sticker to that much
+        // wear, anything above 100 takes it off (Lootline hooks.cpp:263).
+        using WearStickerFn = bool(__fastcall*)(void* api, const char* itemId, int slot, int wear);
         using AllocFn = void* (__fastcall*)(size_t size);
         using SetStringFn = void(__fastcall*)(void* field, const char* text);
         using DispatchFn = bool(__fastcall*)(void* engine, void** eventPointer);
         using RunFrameFn = void(__fastcall*)(void* engine);
 
         ScriptFn g_originalUseTool = nullptr;
+        WearStickerFn g_originalWearSticker = nullptr;
         std::atomic_bool g_installed{ false };
         std::atomic<uint64_t> g_hookCalls{ 0 };
         std::atomic_bool g_inHook{ false };
@@ -763,6 +794,11 @@ namespace NativeApply
         std::atomic_bool g_runFrameHooked{ false };
         std::atomic<uint64_t> g_lastRunFrameAttemptMs{ 0 };
 
+        bool RunFrameHookedImpl()
+        {
+            return g_runFrameHooked.load(std::memory_order_acquire);
+        }
+
         void ProcessJobs();
 
         // panorama's frame, on the game's main thread - the only thread panorama
@@ -800,6 +836,55 @@ namespace NativeApply
                         lastFaultLogMs = nowMs;
                         Log("[use-tool] job pass faulted; the queue continues");
                     }
+                }
+            }
+
+            // A NEW item has no slot of its own (the new bit lives in the same
+            // field), so it stays below every item that has one until CS2
+            // acknowledges it - which only happens through the game's own new
+            // item popup. Waiting a moment keeps that popup honest, then every
+            // settled item takes a real position.
+            __try
+            {
+                LootSOCache::AcknowledgeSettledNew(3000);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+
+            // The Armory's inventory work and Phase 7, in Lootline's order:
+            // GameTick runs from panorama's frame, before the engine's own
+            // (hooks.cpp:656-664). Never from inside the frame-stage callback,
+            // which sits in the middle of CS2's net-update work.
+            __try
+            {
+                ArmoryMainThreadTick();
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                static uint64_t lastArmoryFaultMs = 0;
+                const uint64_t faultNowMs = NowMs();
+
+                if (faultNowMs - lastArmoryFaultMs >= 5000)
+                {
+                    lastArmoryFaultMs = faultNowMs;
+                    Log("[armory-inventory] main-thread tick faulted; the next frame retries");
+                }
+            }
+
+            __try
+            {
+                OnlineMainThreadTick();
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                static uint64_t lastOnlineFrameFaultMs = 0;
+                const uint64_t faultNowMs = NowMs();
+
+                if (faultNowMs - lastOnlineFrameFaultMs >= 5000)
+                {
+                    lastOnlineFrameFaultMs = faultNowMs;
+                    Log("[online] main-thread tick faulted; the next frame retries");
                 }
             }
 
@@ -917,9 +1002,10 @@ namespace NativeApply
 
         // ---- applying ----
 
-        int FirstFreeStickerSlot(const Attachments::Set& set)
+        int FirstFreeStickerSlot(const Attachments::Set& set,
+                                 int limit = Attachments::STICKER_SLOTS)
         {
-            for (int slot = 0; slot < Attachments::STICKER_SLOTS; ++slot)
+            for (int slot = 0; slot < limit; ++slot)
             {
                 if (!set.stickers[slot].present || set.stickers[slot].kit <= 0)
                     return slot;
@@ -1014,6 +1100,22 @@ namespace NativeApply
         struct Job
         {
             bool     charm = false;
+            // A patch on an agent: same slot machinery as a sticker, three
+            // slots instead of six, and no 3D placement.
+            bool     patch = false;
+            // A scrape or a take-off of an existing sticker (WearItemSticker)
+            // instead of an apply.
+            bool     scrape = false;
+            int      slot = -1;
+            int      wearPercent = 0;
+            // A container opening: UseTool(key, case), or UseTool(case, case)
+            // for a souvenir package and for a case opened without a key.
+            bool     container = false;
+            uint16_t containerDefinition = 0;
+            uint64_t caseId = 0;
+            uint64_t keyId = 0;
+            char     caseInstanceId[128]{};
+            char     keyInstanceId[128]{};
             uint64_t toolId = 0;
             uint64_t targetId = 0;
             int      kit = 0;
@@ -1032,6 +1134,91 @@ namespace NativeApply
 
         std::mutex g_jobsMutex;
         std::vector<Job> g_jobs;
+
+        // CS2's item schema is not readable from this side, so the definition
+        // range the Bridge's schema dump gives agents (4613-5602) decides
+        // whether a wear request is about a patch. Gloves overlap that range and
+        // never carry a patch, so the overlap costs nothing.
+        bool IsAgentDefinition(uint16_t definition)
+        {
+            return definition >= 4613 && definition <= 5602;
+        }
+
+        // CS2's scraping popup and its "take this sticker off" go through
+        // InventoryAPI.WearItemSticker, which for our items would be sent to a
+        // Game Coordinator that has never heard of them - the popup spins for
+        // ever. Lootline answers the same native (unboxer.cpp OnWearSticker).
+        bool QueueWearSticker(const char* itemIdText, int slot, int wear)
+        {
+            if (RuntimeModeState::Current() != RuntimeMode::Armory)
+                return false;
+
+            if (!itemIdText || !*itemIdText)
+                return false;
+
+            const uint64_t id = _strtoui64(itemIdText, nullptr, 10);
+
+            if (!id || slot < 0 || slot >= Attachments::STICKER_SLOTS)
+                return false;
+
+            std::vector<ArmoryInventory::ManagedItem> items;
+            if (!ArmoryInventory::SnapshotManagedItems(items))
+                return false;
+
+            const ArmoryInventory::ManagedItem* target = FindManaged(items, id);
+            if (!target)
+                return false;
+
+            // The live item is what the popup is scraping; the projection is the
+            // fallback for an item whose attributes CS2 cannot read back. Only a
+            // slot neither of them fills is not a request this runtime answers.
+            bool carries = target->attachments.stickers[slot].present &&
+                target->attachments.stickers[slot].kit > 0;
+
+            if (!carries)
+            {
+                Attachments::Set live;
+
+                if (LootSOCache::ReadAttachments(id, live) ||
+                    Attachments::ReadStickerSlotsViaItemView(id, live))
+                    carries = live.stickers[slot].present && live.stickers[slot].kit > 0;
+            }
+
+            if (!carries)
+            {
+                Log("[use-tool] wear: slot %d of %016llX carries no sticker - forwarding",
+                    slot, static_cast<unsigned long long>(id));
+                return false;
+            }
+
+            Job job;
+            job.scrape = true;
+            job.targetId = id;
+            job.slot = slot;
+            job.wearPercent = wear;
+            job.patch = IsAgentDefinition(target->definition);
+            // A patch comes off whole: CS2's patch popup sends 0 for a removal.
+            if (job.patch)
+                job.wearPercent = 101;
+            job.dueMs = NowMs() + APPLY_DELAY_MS;
+
+            {
+                std::lock_guard<std::mutex> lock(g_jobsMutex);
+                for (const Job& pending : g_jobs)
+                {
+                    if (pending.scrape && pending.targetId == id && pending.slot == slot)
+                        return true;   // a repeat of the same scrape
+                }
+
+                g_jobs.push_back(job);
+            }
+
+            Log("[use-tool] %s slot %d of %016llX: %s (wear %d) - answered locally",
+                job.patch ? "patch" : "sticker", slot,
+                static_cast<unsigned long long>(id),
+                job.wearPercent > 100 ? "taking off" : "scraping", wear);
+            return true;
+        }
 
         bool ApplySticker(const Job& job)
         {
@@ -1073,13 +1260,14 @@ namespace NativeApply
 
             Attachments::Set next = current;
             MergeProfileAttachments(next, managed);
-            const int slot = FirstFreeStickerSlot(next);
+            const int slots = job.patch ? PATCH_SLOTS : Attachments::STICKER_SLOTS;
+            const int slot = FirstFreeStickerSlot(next, slots);
 
             if (slot < 0)
             {
-                Log("[use-tool] sticker %d: %016llX has no free sticker slot (all %d taken)",
-                    job.kit, static_cast<unsigned long long>(job.targetId),
-                    Attachments::STICKER_SLOTS);
+                Log("[use-tool] %s %d: %016llX has no free slot (all %d taken)",
+                    job.patch ? "patch" : "sticker", job.kit,
+                    static_cast<unsigned long long>(job.targetId), slots);
                 return false;
             }
 
@@ -1087,14 +1275,18 @@ namespace NativeApply
             sticker.present = true;
             sticker.kit = job.kit;
             sticker.scale = 1.0f;
-            sticker.wear = job.wear > 0.0f ? (std::min)(job.wear, 1.0f) : 0.0f;
-            sticker.rotation = job.placed ? job.rotation : 0.0f;
-            sticker.offsetX = job.placed ? job.x : 0.0f;
-            sticker.offsetY = job.placed ? job.y : 0.0f;
+            sticker.wear = !job.patch && job.wear > 0.0f ? (std::min)(job.wear, 1.0f) : 0.0f;
+            sticker.rotation = !job.patch && job.placed ? job.rotation : 0.0f;
+            sticker.offsetX = !job.patch && job.placed ? job.x : 0.0f;
+            sticker.offsetY = !job.patch && job.placed ? job.y : 0.0f;
             // The gun position the sticker is drawn at: where the popup placed it,
-            // which is not necessarily the slot it is kept in.
-            sticker.hasSchema = true;
-            sticker.schema = job.position >= 0 ? job.position : slot;
+            // which is not necessarily the slot it is kept in. A patch has no
+            // placement: its slot is simply where it sits on the agent.
+            if (!job.patch)
+            {
+                sticker.hasSchema = true;
+                sticker.schema = job.position >= 0 ? job.position : slot;
+            }
 
             bool written = false;
             if (completeSnapshot)
@@ -1117,31 +1309,144 @@ namespace NativeApply
                 announced = LootSOCache::NotifyUpdated(job.targetId);
                 // Verify the local inventory actually detached the consumed tool.
                 const bool toolRemoved = LootSOCache::Remove(job.toolId, false);
-                Log("[use-tool] consumed sticker item %016llX removal=%s",
+                Log("[use-tool] consumed %s item %016llX removal=%s",
+                    job.patch ? "patch" : "sticker",
                     static_cast<unsigned long long>(job.toolId), toolRemoved ? "SUCCESS" : "FAILED");
-                if (toolRemoved) RememberConsumed(job.toolId);
+
+                if (toolRemoved)
+                {
+                    RememberConsumed(job.toolId);
+                    // A stack is one item per unit: the unit the player used is
+                    // gone, and the Armory lowers the count, so the last unit is
+                    // the one that stops existing.
+                    ArmoryInventory::RetireConsumedStackUnit(job.toolId);
+                }
 
                 // Persist only when every attachment family is known: either
                 // from the live SOCache snapshot or from the exact managed profile
                 // item merged with the ItemView sticker slots.
                 if (profileCharmKnown)
                     Attachments::RecordApplied(
-                        job.targetId, next, job.toolInstanceId, false, slot, toolRemoved);
+                        job.targetId, next, job.toolInstanceId, false, slot,
+                        toolRemoved, job.patch);
                 else
                     Log("[use-tool] sticker apply persisted later: charm state was not recoverable");
             }
 
+            // A patch's popup is a different one from a sticker's: it waits for
+            // "patch_apply" (1090), and a "sticker_apply" left it spinning for
+            // ever on the agent screen.
             const bool notified = written &&
-                DispatchCustomization(NOTIFICATION_STICKER_APPLY, "sticker_apply", job.targetId);
+                DispatchCustomization(
+                    job.patch ? NOTIFICATION_PATCH_APPLY : NOTIFICATION_STICKER_APPLY,
+                    job.patch ? "patch_apply" : "sticker_apply",
+                    job.targetId);
 
-            Log("[use-tool] sticker %d applied to %016llX in slot %d (position %d): "
-                "attributes %s, inventory %s, popup %s, sticker item %s",
-                sticker.kit, static_cast<unsigned long long>(job.targetId), slot, sticker.schema,
+            Log("[use-tool] %s %d applied to %016llX in slot %d (position %d): "
+                "attributes %s, inventory %s, popup %s, %s item %s",
+                job.patch ? "patch" : "sticker", sticker.kit,
+                static_cast<unsigned long long>(job.targetId), slot, sticker.schema,
                 written ? "written" : "NOT written",
                 announced ? "told" : "NOT told",
                 notified ? "told" : "NOT told",
+                job.patch ? "patch" : "sticker",
                 written ? "used up" : "kept");
             return written;
+        }
+
+        // A scrape or a take-off of a sticker that is already on the item. The
+        // popup's own wear value is the only thing that changes, so this writes
+        // the slot and tells the inventory the way a Game Coordinator answer
+        // would - and tells the popup when the sticker came off.
+        bool ApplyWearSticker(const Job& job)
+        {
+            Attachments::Set current;
+            const bool completeSnapshot = LootSOCache::ReadAttachments(job.targetId, current);
+
+            if (!completeSnapshot &&
+                !Attachments::ReadStickerSlotsViaItemView(job.targetId, current))
+            {
+                Log("[use-tool] wear: %016llX could not be read by SOCache or CS2 ItemView - not changing it",
+                    static_cast<unsigned long long>(job.targetId));
+                return false;
+            }
+
+            // The exact managed Armory item is what the profile says this
+            // instance carries; an inconclusive read is filled from it, so a
+            // scrape never rewrites the other slots from an empty base.
+            std::vector<ArmoryInventory::ManagedItem> managedItems;
+            ArmoryInventory::SnapshotManagedItems(managedItems);
+            const auto found = std::find_if(
+                managedItems.begin(), managedItems.end(),
+                [&job](const ArmoryInventory::ManagedItem& item)
+                {
+                    return item.id == job.targetId;
+                });
+
+            Attachments::Set next = current;
+            MergeProfileAttachments(next, found != managedItems.end() ? &*found : nullptr);
+
+            if (job.slot < 0 || job.slot >= Attachments::STICKER_SLOTS ||
+                !next.stickers[job.slot].present || next.stickers[job.slot].kit <= 0)
+            {
+                Log("[use-tool] wear: slot %d of %016llX is already empty",
+                    job.slot, static_cast<unsigned long long>(job.targetId));
+                return false;
+            }
+
+            const bool removed = job.wearPercent > 100;
+
+            if (removed)
+                next.stickers[job.slot] = Attachments::StickerSlot{};
+            else
+                next.stickers[job.slot].wear = (std::max)(
+                    next.stickers[job.slot].wear,
+                    (std::min)(1.0f, static_cast<float>(job.wearPercent) / 100.0f));
+
+            bool written = false;
+            if (completeSnapshot)
+            {
+                written = LootSOCache::SyncAttachments(job.targetId, next);
+            }
+            else
+            {
+                void* target = LootSOCache::Find(job.targetId);
+                written = target && Attachments::WriteStickerSlots(target, next, &current);
+            }
+
+            if (!written)
+            {
+                Log("[use-tool] wear: slot %d of %016llX could not be written",
+                    job.slot, static_cast<unsigned long long>(job.targetId));
+                return false;
+            }
+
+            LootSOCache::NotifyUpdated(job.targetId);
+
+            // The Bridge has to hear it too, or the next projection puts the
+            // sticker back at its old wear.
+            Attachments::RecordApplied(
+                job.targetId, next, nullptr, false, job.slot, false, job.patch);
+
+            // Lootline notifies only when the sticker comes off: a scrape is the
+            // game's own wear change and the popup redraws itself.
+            bool notified = false;
+            if (removed)
+            {
+                notified = DispatchCustomization(
+                    job.patch ? NOTIFICATION_PATCH_REMOVE : NOTIFICATION_STICKER_REMOVE,
+                    job.patch ? "patch_remove" : "sticker_remove",
+                    job.targetId);
+            }
+
+            Log("[use-tool] %s slot %d of %016llX %s (wear %d): attributes written, "
+                "inventory told, %s",
+                job.patch ? "patch" : "sticker", job.slot,
+                static_cast<unsigned long long>(job.targetId),
+                removed ? "taken off" : "scraped", job.wearPercent,
+                removed ? (notified ? "popup told" : "popup NOT told")
+                        : "the popup updates itself");
+            return true;
         }
 
         bool ApplyCharm(const Job& job)
@@ -1227,12 +1532,147 @@ namespace NativeApply
             return written;
         }
 
+        // Wall-clock milliseconds, unlike NowMs() (steady_clock's time since
+        // boot). A drop's id carries this value above bit 12 and the Armory
+        // profile keeps the same moment as the item's creation date, so it has
+        // to be the real date: a boot-relative number gave the drop an id below
+        // every Armory item's (0x7000000B.. against 0x701A..), which CS2's
+        // id-ordered grid drew at the bottom of the group, and recorded it as
+        // 1970-01-01, which made the next projection create it a second time.
+        uint64_t EpochMs()
+        {
+            FILETIME fileTime{};
+            GetSystemTimeAsFileTime(&fileTime);
+
+            ULARGE_INTEGER ticks;
+            ticks.LowPart = fileTime.dwLowDateTime;
+            ticks.HighPart = fileTime.dwHighDateTime;
+
+            // 100-ns ticks since 1601-01-01 to milliseconds since 1970-01-01.
+            return (ticks.QuadPart - 116444736000000000ull) / 10000ull;
+        }
+
         // Kept free of local objects so it may sit inside __try.
+        // Unix seconds as an ISO date, for the report the Bridge reads.
+        std::string IsoTimeSeconds(uint64_t seconds)
+        {
+            const std::time_t value = static_cast<std::time_t>(seconds);
+            std::tm utc{};
+            if (gmtime_s(&utc, &value) != 0) return std::string{};
+
+            char text[32]{};
+            std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                utc.tm_hour, utc.tm_min, utc.tm_sec);
+            return text;
+        }
+
+        // Opens one of the Armory's cases the way the Game Coordinator would.
+        //
+        // CS2's Unlock button sends InventoryAPI.UseTool(key, case) and starts the
+        // reel immediately; the answer it waits for never comes for an item Valve
+        // does not know. So the runtime rolls from the container's table, makes
+        // the drop in the local inventory as a found-in-crate item, takes the case
+        // and the key, and sends the "crate_unlock" notification the popup
+        // listens for. The drop is reported to the Bridge, which writes it into
+        // the Armory profile under the same instance id - so the next Apply keeps
+        // it instead of putting the case back.
+        bool ApplyContainer(const Job& job)
+        {
+            Containers::Rolled rolled;
+            if (!Containers::Roll(job.containerDefinition, rolled))
+            {
+                Log("[use-tool] case %016llX: definition %u has no drop table - not opening",
+                    static_cast<unsigned long long>(job.caseId), job.containerDefinition);
+                return false;
+            }
+
+            // Whole seconds, because the Bridge stores the ISO date this report
+            // carries and projects the item back from it: a millisecond part
+            // here would not survive the round trip, and the re-projection would
+            // derive a different id for the same drop - two of it on the grid.
+            const uint64_t createdAtMs = EpochMs() / 1000ull * 1000ull;
+            char dropInstanceId[96]{};
+            std::snprintf(dropInstanceId, sizeof(dropInstanceId), "case-drop-%llu",
+                static_cast<unsigned long long>(createdAtMs));
+
+            // The same quality the Armory's projection will give this instance.
+            const int quality = rolled.souvenir ? 12 : rolled.statTrak ? 9 :
+                rolled.definition >= 500 ? 3 : 4;
+            const int statTrak = rolled.statTrak ? 0 : -1;
+
+            LootSOCache::NewItem drop;
+            drop.definition = rolled.definition;
+            drop.paintKit = rolled.paintKit;
+            drop.quality = quality;
+            drop.rarity = rolled.rarity;
+            drop.seed = rolled.seed;
+            drop.wear = rolled.wear;
+            drop.statTrak = statTrak;
+            drop.tradableAfter = static_cast<uint32_t>(std::time(nullptr) + 7 * 24 * 60 * 60);
+            // A drop arrives NEW with the pickup method the Game Coordinator
+            // sends for an opening (found in crate, 5). CS2's weapon-case popup
+            // cancels its "unable to retrieve your item" timer only for such an
+            // update - with PICKUP_PURCHASED the reel always ended in that
+            // error (Lootline unboxer.cpp:383).
+            drop.pickup = LootSOCache::PICKUP_FOUND_IN_CRATE;
+            drop.origin = ORIGIN_FOUND_IN_CRATE;
+            drop.id = ArmoryInventory::ProjectedItemId(dropInstanceId, rolled.definition, quality,
+                rolled.rarity, rolled.paintKit, rolled.seed, rolled.wear, statTrak, createdAtMs);
+
+            const LootSOCache::CreateResult created = LootSOCache::Create(drop);
+            if (created != LootSOCache::CreateResult::Ok)
+            {
+                Log("[use-tool] case %016llX: the drop (def %u paint %d) could not be created (%d) - case and key kept",
+                    static_cast<unsigned long long>(job.caseId), rolled.definition, rolled.paintKit,
+                    static_cast<int>(created));
+                return false;
+            }
+
+            const bool caseRemoved = LootSOCache::Remove(job.caseId, false);
+            const bool keyRemoved = job.keyId == 0 || LootSOCache::Remove(job.keyId, false);
+            if (caseRemoved) RememberConsumed(job.caseId);
+            if (job.keyId && keyRemoved) RememberConsumed(job.keyId);
+
+            const bool notified = DispatchCustomization(NOTIFICATION_UNLOCK_CRATE, "crate_unlock", drop.id);
+
+            Attachments::ContainerOpen report;
+            report.caseInstanceId = job.caseInstanceId;
+            report.keyInstanceId = job.keyInstanceId;
+            report.dropInstanceId = dropInstanceId;
+            report.definition = rolled.definition;
+            report.paintKit = rolled.paintKit;
+            report.rarity = rolled.rarity;
+            report.quality = quality;
+            report.seed = rolled.seed;
+            report.wear = rolled.wear;
+            report.statTrak = rolled.statTrak;
+            report.souvenir = rolled.souvenir;
+            report.createdAt = IsoTimeSeconds(createdAtMs / 1000);
+            report.tradableAfter = IsoTimeSeconds(drop.tradableAfter);
+            Attachments::RecordContainerOpen(report);
+
+            Log("[use-tool] case %u (%016llX) opened with key %016llX: def %u paint %d rarity %d float %.5f "
+                "seed %d%s%s -> drop %016llX, case %s, key %s, popup %s",
+                job.containerDefinition, static_cast<unsigned long long>(job.caseId),
+                static_cast<unsigned long long>(job.keyId), rolled.definition, rolled.paintKit,
+                rolled.rarity, rolled.wear, rolled.seed,
+                rolled.statTrak ? " StatTrak" : "", rolled.souvenir ? " Souvenir" : "",
+                static_cast<unsigned long long>(drop.id),
+                caseRemoved ? "used up" : "NOT removed", keyRemoved ? "used up" : "NOT removed",
+                notified ? "told" : "NOT told");
+            return true;
+        }
+
         void RunJob(const Job& job)
         {
             __try
             {
-                if (job.charm)
+                if (job.container)
+                    ApplyContainer(job);
+                else if (job.scrape)
+                    ApplyWearSticker(job);
+                else if (job.charm)
                     ApplyCharm(job);
                 else
                     ApplySticker(job);
@@ -1281,10 +1721,22 @@ namespace NativeApply
             if (RuntimeModeState::Current() != RuntimeMode::Armory)
                 return false;
 
-            if (!toolIdText || !*toolIdText)
-                return false;
+            // CS2 sends the subject as the TARGET and a tool id as the tool,
+            // except when the item is its own tool: a souvenir package opened
+            // from the Armory arrives as UseTool("undefined", packageId) - the
+            // text is not a number at all, which the game's own path then hands
+            // to the Game Coordinator, and that answers with the Steam
+            // connection error because it has never heard of the package.
+            uint64_t toolId = toolIdText && *toolIdText
+                ? _strtoui64(toolIdText, nullptr, 10)
+                : 0;
 
-            const uint64_t toolId = _strtoui64(toolIdText, nullptr, 10);
+            const uint64_t namedTarget = itemIdText && *itemIdText
+                ? _strtoui64(itemIdText, nullptr, 10)
+                : 0;
+
+            if (!toolId && namedTarget)
+                toolId = namedTarget;
 
             if (!toolId)
                 return false;
@@ -1300,17 +1752,87 @@ namespace NativeApply
                 return true;
             }
 
-            // A used tool comes with no item id at all: Lootline takes the Charm
-            // Detachment Pack in this same hook as `UseTool(tool, "")`
-            // (unboxer.cpp OnUseTool -> QueueToolUse). The empty id is the
-            // request, not a malformed one, and CS2's unpack popup has no answer
-            // of its own for our pack.
-            if (!itemIdText || !*itemIdText)
+            // A request with no target id at all names the tool as its own
+            // subject: Lootline takes the Charm Detachment Pack as
+            // `UseTool(tool, "")` and a souvenir package as `UseTool(case, "")`
+            // (unboxer.cpp:6731). Both are read as UseTool(item, item), so a
+            // package opened that way reaches the container branch below
+            // instead of being sent to a Game Coordinator that refuses it.
+            const uint64_t targetId = itemIdText && *itemIdText
+                ? _strtoui64(itemIdText, nullptr, 10)
+                : toolId;
+
+            if (!targetId)
                 return false;
 
-            const uint64_t targetId = _strtoui64(itemIdText, nullptr, 10);
+            // A container: CS2's Unlock button calls UseTool(key, case), and a
+            // souvenir package (or a case opened without a key) calls
+            // UseTool(case, case) or UseTool(case, ""). The Game Coordinator has never heard of an
+            // Armory case, so the opening is answered here - forwarded, the reel
+            // would spin for ever.
+            {
+                std::vector<ArmoryInventory::ManagedItem> owned;
+                if (ArmoryInventory::SnapshotManagedItems(owned))
+                {
+                    const ArmoryInventory::ManagedItem* caseItem = FindManaged(owned, targetId);
+                    Containers::Entry container;
 
-            if (!targetId || toolId == targetId)
+                    if (caseItem && Containers::Find(caseItem->definition, container))
+                    {
+                        if (RecentlyConsumed(targetId))
+                        {
+                            Log("[use-tool] case %016llX was just opened - the repeat is answered locally",
+                                static_cast<unsigned long long>(targetId));
+                            return true;
+                        }
+
+                        // A key that is not one of ours cannot be spent here; the
+                        // case still opens, and only its own key is taken.
+                        const ArmoryInventory::ManagedItem* keyItem =
+                            toolId != targetId ? FindManaged(owned, toolId) : nullptr;
+
+                        Job job;
+                        job.container = true;
+                        job.caseId = targetId;
+                        job.keyId = keyItem ? toolId : 0;
+                        job.containerDefinition = caseItem->definition;
+                        strncpy_s(job.caseInstanceId, sizeof(job.caseInstanceId),
+                            caseItem->instanceId.c_str(), _TRUNCATE);
+                        if (keyItem)
+                            strncpy_s(job.keyInstanceId, sizeof(job.keyInstanceId),
+                                keyItem->instanceId.c_str(), _TRUNCATE);
+                        job.dueMs = NowMs() + OPEN_RESULT_DELAY_MS;
+
+                        {
+                            std::lock_guard<std::mutex> lock(g_jobsMutex);
+                            for (const Job& pending : g_jobs)
+                            {
+                                if (pending.container && pending.caseId == job.caseId)
+                                    return true;   // a double click
+                            }
+
+                            g_jobs.push_back(job);
+                        }
+
+                        Log("[use-tool] case %016llX (%s): opening locally with key %016llX",
+                            static_cast<unsigned long long>(job.caseId), container.name.c_str(),
+                            static_cast<unsigned long long>(job.keyId));
+                        return true;
+                    }
+
+                    if (caseItem)
+                    {
+                        // Ours, but with no drop table for its definition, so it
+                        // cannot open here and falls through to CS2, whose Game
+                        // Coordinator has never heard of it. Name the definition
+                        // instead of letting the item look like a case.
+                        Log("[use-tool] %016llX def=%u has no container table - forwarding to CS2",
+                            static_cast<unsigned long long>(targetId), caseItem->definition);
+                    }
+                }
+            }
+
+            if (toolId == targetId)
                 return false;
 
             if (RecentlyConsumed(toolId))
@@ -1333,10 +1855,15 @@ namespace NativeApply
             if (!tool || !target)
                 return false;
 
-            if (tool->definition != DEF_STICKER && tool->definition != DEF_KEYCHAIN)
+            if (tool->definition != DEF_STICKER && tool->definition != DEF_KEYCHAIN &&
+                tool->definition != DEF_PATCH)
                 return false;
 
             const bool charm = tool->definition == DEF_KEYCHAIN;
+            // A patch tool used on an agent: CS2's own flow waits for the Game
+            // Coordinator to write the patch, so forwarded it spins for ever
+            // and the agent never gets it. Handled here like a sticker.
+            const bool patch = tool->definition == DEF_PATCH;
 
             // The Armory projection stores a sticker/charm tool's kit identity
             // in its native tool fields (stickerKit / keychain / keychainSeed).
@@ -1344,6 +1871,7 @@ namespace NativeApply
             // reading the tool as an attachment-bearing weapon always misses.
             Job job;
             job.charm = charm;
+            job.patch = patch;
             job.toolId = toolId;
             job.targetId = targetId;
             strncpy_s(job.toolInstanceId, sizeof(job.toolInstanceId),
@@ -1383,30 +1911,44 @@ namespace NativeApply
             {
                 if (tool->stickerKit <= 0)
                 {
-                    Log("[use-tool] sticker tool %016llX has no projected sticker kit (stickerKit=%d) - forwarding",
-                        static_cast<unsigned long long>(toolId), tool->stickerKit);
+                    Log("[use-tool] %s tool %016llX has no projected %s kit (stickerKit=%d) - forwarding",
+                        patch ? "patch" : "sticker",
+                        static_cast<unsigned long long>(toolId),
+                        patch ? "patch" : "sticker", tool->stickerKit);
                     return false;
                 }
 
                 job.kit = tool->stickerKit;
                 job.wear = tool->wear;
 
-                int popupSlot = -1;
-                PlacementValues placement;
-                job.placed = ReadStickerPlacement(popupSlot, placement);
-                job.wear = placement.wear;
-                job.rotation = placement.rotation;
-                job.x = placement.offsetX;
-                job.y = placement.offsetY;
+                if (patch)
+                {
+                    // A patch has no 3D placement: it simply sits in one of the
+                    // agent's three slots. Which slot the popup picked lives in a
+                    // global Lootline reads through its own signature, which this
+                    // build does not carry - so the first free slot it is.
+                    Log("[use-tool] patch %d on %016llX: first free slot - applying",
+                        job.kit, static_cast<unsigned long long>(targetId));
+                }
+                else
+                {
+                    int popupSlot = -1;
+                    PlacementValues placement;
+                    job.placed = ReadStickerPlacement(popupSlot, placement);
+                    job.wear = placement.wear;
+                    job.rotation = placement.rotation;
+                    job.x = placement.offsetX;
+                    job.y = placement.offsetY;
 
-                if (job.placed && popupSlot >= 0 && popupSlot < Attachments::STICKER_SLOTS)
-                    job.position = popupSlot;
+                    if (job.placed && popupSlot >= 0 && popupSlot < Attachments::STICKER_SLOTS)
+                        job.position = popupSlot;
 
-                Log("[use-tool] sticker %d on %016llX: %s - applying",
-                    job.kit, static_cast<unsigned long long>(targetId),
-                    job.placed
-                        ? "at the popup's spot"
-                        : "the popup's placement could not be read - first free slot, default position");
+                    Log("[use-tool] sticker %d on %016llX: %s - applying",
+                        job.kit, static_cast<unsigned long long>(targetId),
+                        job.placed
+                            ? "at the popup's spot"
+                            : "the popup's placement could not be read - first free slot, default position");
+                }
             }
 
             {
@@ -1479,6 +2021,27 @@ namespace NativeApply
             if (g_originalUseTool)
                 g_originalUseTool(api, toolId, itemId);
         }
+
+        // CS2's scrape / take-off. Answered locally for an Armory item that
+        // carries a sticker in that slot; everything else is the game's own.
+        bool __fastcall HkWearItemSticker(void* api, const char* itemId, int slot, int wear)
+        {
+            bool handled = false;
+
+            __try
+            {
+                handled = QueueWearSticker(itemId, slot, wear);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                handled = false;
+            }
+
+            if (handled)
+                return true;
+
+            return g_originalWearSticker ? g_originalWearSticker(api, itemId, slot, wear) : false;
+        }
     }
 
     bool Ready()
@@ -1504,6 +2067,10 @@ namespace NativeApply
 
     bool Initialize()
     {
+        // The drop tables a container opening rolls from (the Bridge writes
+        // them next to the inventory projection).
+        Containers::Initialize();
+
         if (g_installed.load())
             return true;
 
@@ -1564,6 +2131,30 @@ namespace NativeApply
             std::snprintf(g_lastError, sizeof(g_lastError), "MH_EnableHook(UseTool) failed");
             Log("[use-tool] %s", g_lastError);
             return false;
+        }
+
+        // The scraping popup and "take the sticker off": the same native
+        // Lootline hooks (hooks.cpp hkWearItemSticker). Missing here only means
+        // those requests keep going to the game, so it is not fatal.
+        {
+            const uintptr_t wearSticker = ResolveInventoryFunction("WearItemSticker");
+
+            if (!wearSticker)
+            {
+                Log("[use-tool] WearItemSticker not found in this build - scraping and take-off stay with CS2");
+            }
+            else if (MH_CreateHook_p(reinterpret_cast<void*>(wearSticker),
+                         reinterpret_cast<void*>(&HkWearItemSticker),
+                         reinterpret_cast<void**>(&g_originalWearSticker)) == 0 &&
+                     MH_EnableHook_p(reinterpret_cast<void*>(wearSticker)) == 0)
+            {
+                Log("[use-tool] sticker wear hook: ok at 0x%p (scraping and take-off answered locally)",
+                    (void*)wearSticker);
+            }
+            else
+            {
+                Log("[use-tool] sticker wear hook could not be installed - scraping stays with CS2");
+            }
         }
 
         const bool notifier = ResolveNotifier(client);
@@ -1641,5 +2232,13 @@ namespace NativeApply
     bool NotifyCustomization(int type, const char* typeName, uint64_t itemId)
     {
         return DispatchCustomization(type, typeName, itemId);
+    }
+}
+
+namespace NativeApply
+{
+    bool RunFrameHooked()
+    {
+        return RunFrameHookedImpl();
     }
 }

@@ -30,6 +30,11 @@ namespace NativeApply
     // destroys the round's entities then. Set once per frame-stage tick.
     void SetLoadoutQuiet(bool quiet);
 
+    // True once panorama's CUIEngine::RunFrame hook is installed: the Armory's
+    // inventory work and Phase 7 run there (Lootline's GameTick), and the
+    // frame-stage hook falls back to running them itself until then.
+    bool RunFrameHooked();
+
     // Resolves an InventoryAPI function by its registered name: the client
     // registers each one as "lea rdx, [function] ; lea rcx, [name]". 0 when
     // this build does not register it. Lootline finds its tool hooks the same
