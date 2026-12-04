@@ -111,6 +111,16 @@ namespace Tools
         // derives from the instance, so they survive an Apply and a restart.
         std::mutex g_mutex;
         std::unordered_map<uint64_t, uint64_t> g_stored;
+        // The durable truth: which Armory instance sits in which unit. The CS2
+        // item id an instance projects to is derived from the instance *and* the
+        // moment it was first created, so it is not a key that survives a
+        // restart - a state file keyed by it named items that no longer existed
+        // by the time it was read again, and every unit came back empty while
+        // the Armory still showed the items inside it.
+        std::unordered_map<std::string, std::string> g_storedInstances;
+        // Pairs read from a state file written before instance ids were kept:
+        // real item ids, resolved through the projection on the next adoption.
+        std::vector<std::pair<uint64_t, uint64_t>> g_storedLegacy;
         // Banked charges, like Lootline's g_charmDetachments: a used pack adds
         // three, each take-off spends one. Never derived from what is owned -
         // owning a pack is not the same as having loaded it.
@@ -168,15 +178,11 @@ namespace Tools
             json += "  \"stored\": [";
 
             bool first = true;
-            for (const auto& entry : g_stored)
+            for (const auto& entry : g_storedInstances)
             {
-                char line[128];
-                std::snprintf(line, sizeof(line),
-                    "%s\n    {\"item\": %llu, \"unit\": %llu}",
-                    first ? "" : ",",
-                    static_cast<unsigned long long>(entry.first),
-                    static_cast<unsigned long long>(entry.second));
-                json += line;
+                json += first ? "\n    " : ",\n    ";
+                json += "{\"itemInstance\": \"" + entry.first +
+                        "\", \"unitInstance\": \"" + entry.second + "\"}";
                 first = false;
             }
 
@@ -209,6 +215,26 @@ namespace Tools
                 ++at;
 
             return _strtoui64(text.c_str() + at, nullptr, 10);
+        }
+
+        // The quoted string after `key:` - an instance id, which is what a
+        // stored pair is held by now.
+        bool ReadStringValue(const std::string& text, size_t key, std::string& out)
+        {
+            const size_t colon = text.find(':', key);
+            if (colon == std::string::npos)
+                return false;
+
+            const size_t open = text.find('"', colon);
+            if (open == std::string::npos)
+                return false;
+
+            const size_t close = text.find('"', open + 1);
+            if (close == std::string::npos || close == open + 1)
+                return false;
+
+            out = text.substr(open + 1, close - open - 1);
+            return true;
         }
 
         void LoadState()
@@ -270,26 +296,64 @@ namespace Tools
                 }
             }
 
+            // {"itemInstance": "...", "unitInstance": "..."} - the form that
+            // survives a restart, because an instance keeps its id for ever.
             size_t at = 0;
+            while ((at = text.find("\"itemInstance\"", at)) != std::string::npos)
+            {
+                std::string item;
+                std::string unit;
+
+                const size_t unitKey = text.find("\"unitInstance\"", at + 14);
+
+                if (!ReadStringValue(text, at, item) ||
+                    unitKey == std::string::npos ||
+                    !ReadStringValue(text, unitKey, unit))
+                {
+                    at += 14;
+                    continue;
+                }
+
+                g_storedInstances[item] = unit;
+                at = unitKey + 14;
+            }
+
+            // {"item": 123, "unit": 456} - a file from an older build. The ids
+            // are read and then resolved through the projection, because they may
+            // already name items this session does not have.
+            at = 0;
             while ((at = text.find("{\"item\"", at)) != std::string::npos)
             {
-                size_t itemAt = at;
+                const size_t itemColon = text.find(':', at);
+                if (itemColon == std::string::npos)
+                    break;
+
+                size_t itemAt = itemColon;
                 const uint64_t item = ReadNumber(text, itemAt);
 
-                const size_t unitKey = text.find("\"unit\"", itemAt);
+                const size_t unitKey = text.find("\"unit\"", itemColon);
                 if (unitKey == std::string::npos)
                     break;
 
-                size_t unitAt = unitKey;
+                const size_t unitColon = text.find(':', unitKey);
+                if (unitColon == std::string::npos)
+                    break;
+
+                size_t unitAt = unitColon;
                 const uint64_t unit = ReadNumber(text, unitAt);
+
                 if (item && unit)
+                {
                     g_stored[item] = unit;
+                    g_storedLegacy.push_back({ item, unit });
+                }
 
                 at = unitAt;
             }
 
-            Log("[tools] state loaded: %zu stored item(s), %d detachment charge(s), %zu used pack(s)",
-                g_stored.size(), g_detachmentCharges, g_spentPacks.size());
+            Log("[tools] state loaded: %zu stored item(s), %zu by instance id, %d detachment charge(s), %zu used pack(s)",
+                g_stored.size(), g_storedInstances.size(), g_detachmentCharges,
+                g_spentPacks.size());
         }
 
         // Caller holds g_mutex.
@@ -505,7 +569,6 @@ namespace Tools
 
                     g_stored[job.item] = unit;
                     count = CountStoredLocked(unit);
-                    SaveStateLocked();
                     write = true;
 
                     notification = NOTIFY_CASKET_ADDED;
@@ -527,7 +590,6 @@ namespace Tools
 
                     g_stored.erase(entry);
                     count = CountStoredLocked(unit);
-                    SaveStateLocked();
                     write = true;
 
                     notification = NOTIFY_CASKET_REMOVED;
@@ -548,17 +610,42 @@ namespace Tools
             if (moved)
             {
                 ArmoryInventory::ManagedItem subject;
+                ArmoryInventory::ManagedItem unitItem;
 
-                if (ArmoryInventory::FindManaged(job.item, subject))
+                const bool haveSubject = ArmoryInventory::FindManaged(job.item, subject);
+                const bool haveUnit = ArmoryInventory::FindManaged(job.casket, unitItem);
+
+                // Persisted by instance id: the item id the projection gives an
+                // instance changes with the next session, the instance does not.
+                if (haveSubject && haveUnit && !subject.instanceId.empty() &&
+                    !unitItem.instanceId.empty())
                 {
-                    const uint64_t unit = job.kind == JobKind::PutIn ? job.casket : 0;
-                    const bool remade = RecreateInUnit(subject, unit);
+                    std::lock_guard<std::mutex> lock(g_mutex);
+
+                    if (job.kind == JobKind::PutIn)
+                        g_storedInstances[subject.instanceId] = unitItem.instanceId;
+                    else
+                        g_storedInstances.erase(subject.instanceId);
+
+                    SaveStateLocked();
+                }
+
+                if (haveSubject)
+                {
+                    const uint64_t target = job.kind == JobKind::PutIn ? job.casket : 0;
+                    const bool remade = RecreateInUnit(subject, target);
 
                     Log("[tools] storage: %llu %s (unit %llu) - %s",
                         static_cast<unsigned long long>(job.item),
-                        unit ? "made again inside the unit" : "back in the inventory",
+                        target ? "made again inside the unit" : "back in the inventory",
                         static_cast<unsigned long long>(job.casket),
                         remade ? "ok" : "NOT made again");
+                }
+                else
+                {
+                    Log("[tools] storage: %llu moved, but the projection no longer carries "
+                        "it - not made again",
+                        static_cast<unsigned long long>(job.item));
                 }
             }
 
@@ -1057,35 +1144,85 @@ namespace Tools
         // leaves its unit. Units still in the projection get our count written
         // back, because the projection carries the profile's (0), not the
         // runtime's.
-        void SyncUnitCounts()
+        void ReconcileStored()
         {
-            MigrateStoredIds();
+            std::unordered_map<std::string, std::string> instances;
+            std::vector<std::pair<uint64_t, uint64_t>> legacy;
 
-            std::lock_guard<std::mutex> lock(g_mutex);
-            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                instances = g_storedInstances;
+                legacy = g_storedLegacy;
+                g_storedLegacy.clear();
+            }
 
-            for (auto entry = g_stored.begin(); entry != g_stored.end();)
+            if (instances.empty() && legacy.empty())
+                return;
+
+            std::vector<ArmoryInventory::ManagedItem> items;
+            if (!ArmoryInventory::SnapshotManagedItems(items) || items.empty())
+                return;   // nothing to resolve against yet
+
+            std::unordered_map<std::string, const ArmoryInventory::ManagedItem*> byInstance;
+
+            for (const auto& item : items)
+            {
+                if (!item.instanceId.empty())
+                    byInstance[item.instanceId] = &item;
+            }
+
+            // A file written before instance ids were kept: resolve its ids
+            // through the projection (current id first, then the pre-v7.11 hash)
+            // and hold the pair by instance from now on.
+            for (const auto& entry : legacy)
             {
                 ArmoryInventory::ManagedItem item;
                 ArmoryInventory::ManagedItem unit;
 
-                if (!ArmoryInventory::FindManaged(entry->first, item) ||
-                    !ArmoryInventory::FindManaged(entry->second, unit) ||
-                    unit.definition != DEF_CASKET)
+                if (!ArmoryInventory::FindManaged(entry.first, item) &&
+                    !ArmoryInventory::FindManagedByLegacyId(entry.first, item))
+                    continue;
+
+                if (!ArmoryInventory::FindManaged(entry.second, unit) &&
+                    !ArmoryInventory::FindManagedByLegacyId(entry.second, unit))
+                    continue;
+
+                if (!item.instanceId.empty() && !unit.instanceId.empty())
+                    instances[item.instanceId] = unit.instanceId;
+            }
+
+            std::unordered_map<std::string, std::string> kept;
+            std::unordered_map<uint64_t, uint64_t> resolved;
+            int dropped = 0;
+
+            for (const auto& entry : instances)
+            {
+                const auto item = byInstance.find(entry.first);
+                const auto unit = byInstance.find(entry.second);
+
+                // A unit the profile no longer carries releases its items, and an
+                // item it no longer carries leaves its unit.
+                if (item == byInstance.end() || unit == byInstance.end() ||
+                    unit->second->definition != DEF_CASKET)
                 {
-                    Log("[tools] storage: %llu leaves unit %llu - it is gone from the profile",
-                        static_cast<unsigned long long>(entry->first),
-                        static_cast<unsigned long long>(entry->second));
-                    entry = g_stored.erase(entry);
-                    changed = true;
+                    ++dropped;
                     continue;
                 }
 
-                ++entry;
+                kept[entry.first] = entry.second;
+                resolved[item->second->id] = unit->second->id;
             }
 
-            if (changed)
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_storedInstances = kept;
+                g_stored = resolved;
                 SaveStateLocked();
+            }
+
+            if (dropped)
+                Log("[tools] storage: %d stored item(s) left their unit - they are "
+                    "gone from the profile", dropped);
         }
 
         // Lootline stamps a unit's "modification date" when it is named, and CS2
@@ -1463,7 +1600,7 @@ namespace Tools
         if (generation != g_syncedGeneration)
         {
             g_syncedGeneration = generation;
-            SyncUnitCounts();
+            ReconcileStored();
             RestoreStoredItems();
             WriteNamedUnitDates();
             WriteUnitCounts();

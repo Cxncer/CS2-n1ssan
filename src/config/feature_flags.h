@@ -15,8 +15,11 @@
 // A key that is absent, or a file that cannot be read, means "on": a missing
 // file must never silently empty someone's inventory. `safeMode` is the
 // exception - it turns itself on when the previous session ended without
-// clearing its marker (a crash, or a forced kill), and only an explicit
-// `"safeMode": false` overrides that. Safe mode switches off everything that
+// clearing its marker (a crash, or a forced kill) *and* the crash trap recorded
+// the fatal fault in this DLL or at an address no module owns. A crash with no
+// fault record at all is not attributed to this DLL, and neither is a fault
+// inside a game module or a sibling n1ssan component: those leave the
+// subsystems on. Only an explicit `"safeMode": false` overrides the decision. Safe mode switches off everything that
 // writes to CS2's inventory, equipment or entities, and leaves the overlay and
 // auto-accept running, so a broken build still boots and still reports.
 namespace FeatureFlags

@@ -18,8 +18,22 @@ void LogMarkCleanExit();
 
 // True when the previous session left that marker behind: it crashed, was
 // killed, or is still up. Read once during LogInit, before the marker is
-// rewritten, and used to decide the automatic safe mode.
+// rewritten, and used to decide the automatic safe mode. The marker alone says
+// a session died; LogPreviousSessionFaultWasOurs says whose fault it was.
 bool LogPreviousSessionCrashed();
+// Whether the crash trap wrote an attribution for that session at all.
+bool LogPreviousSessionFaultRecorded();
+
+// True when that crash is this DLL's to answer for: the fatal fault was inside
+// n1ssan-dll.dll, or the instruction pointer belonged to no module at all (a
+// corrupted function pointer). False when it was inside a game module, and
+// false when there was no crash. Safe mode keys off this, so a fault in
+// panorama.dll does not cost the next session its inventory and skins.
+bool LogPreviousSessionFaultWasOurs();
+
+// "panorama.dll+0xD30D0", "an unmapped address", or "an unrecorded fault",
+// for the line that explains which way safe mode went.
+const char* LogPreviousSessionFaultName();
 
 // Tracing that only runs when N1SSAN_DEBUG=1 is set in the environment.
 // The per-frame tags below ([hud-find], [pw], [apply], [attr-entry],

@@ -57,6 +57,11 @@ namespace
     // item; settling the drop at the usual grace took that item away while the
     // reveal was still waiting, and the page drew black.
     constexpr uint64_t CRATE_SETTLE_GRACE_MS = 10000;
+    // How long an item badged as new on this session's injection keeps the bit.
+    // The popup is the point of the badge, so it has to outlast the moment the
+    // player opens the inventory; the settle pass still has to run, or the
+    // badged items share one slot and sink under the default items.
+    constexpr uint64_t NEW_BADGE_SETTLE_GRACE_MS = 20000;
     constexpr int VFUNC_TYPECACHE_REMOVE = 3;
     constexpr int VFUNC_ITEM_DESTRUCT = 1;
     constexpr int SO_EVENT_INCREMENTAL = 4;
@@ -868,10 +873,18 @@ namespace LootSOCache
 
                 // A found-in-crate drop belongs to CS2's reveal page until its
                 // timer has passed: the page is what acknowledges a real
-                // unboxing, not this pass.
+                // unboxing, not this pass. An item badged new on this session's
+                // injection keeps its badge a little longer than the ordinary
+                // grace, so the native new-item popup is actually seen; both
+                // still settle, so neither shares a slot with the rest.
+                const uint32_t arrival = position & 0xFFu;
+
                 const uint64_t settleMs =
-                    (position & 0xFFu) == static_cast<uint32_t>(PICKUP_FOUND_IN_CRATE)
-                        ? CRATE_SETTLE_GRACE_MS : graceMs;
+                    arrival == static_cast<uint32_t>(PICKUP_FOUND_IN_CRATE)
+                        ? CRATE_SETTLE_GRACE_MS
+                        : arrival == static_cast<uint32_t>(PICKUP_PURCHASED)
+                            ? NEW_BADGE_SETTLE_GRACE_MS
+                            : graceMs;
 
                 if (now - seen->second < settleMs)
                     continue;

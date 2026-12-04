@@ -4,7 +4,7 @@
 //
 // Ported from Lootline 2.0 `source/chadware2/features/online/online.cpp`
 // (ISteamNetworkingMessages through steam_api64, CS2's in-process
-// steamnetworkingsockets copy preferred, relay-only ICE, hello / answer,
+// steamnetworkingsockets copy preferred, hello / answer,
 // session diagnostics, and its apply order: guns and knives off the level's
 // weapon entities first, then the gloves and the agent on the pawns). A peer's
 // gun, knife, gloves and agent are drawn on your screen only. The wire format is
@@ -66,9 +66,6 @@ namespace
     constexpr int SEND_RELIABLE = 8;        // k_nSteamNetworkingSend_Reliable
     constexpr int SEND_RESTART = 32;        // ..._AutoRestartBrokenSession
     constexpr int RESULT_OK = 1;            // k_EResultOK
-    constexpr int CONFIG_ICE_ENABLE = 104;  // k_ESteamNetworkingConfig_P2P_Transport_ICE_Enable
-    constexpr int ICE_DISABLE = 0;          // no ICE work: no IP address is shared
-    constexpr int ICE_DEFAULT = -1;
     // Our own channel: a Lootline client on its 7417 channel never sees us.
     constexpr int CHANNEL = 7418;
 
@@ -88,7 +85,6 @@ namespace
     using InfoFn = int(__cdecl*)(void* self, const Identity* who, void* info,
                                  void* quickStatus);
     using SteamIdFn = std::uint64_t(__cdecl*)(void* user);
-    using SetIntFn = bool(__cdecl*)(void* utils, int config, std::int32_t value);
     using ReleaseFn = void(__cdecl*)(void* message);
 
     struct Steam
@@ -97,16 +93,13 @@ namespace
         bool ok = false;
         std::uint64_t lastTryMs = 0;
         void* messages = nullptr;       // CS2's own copy when it has one
-        void* utils = nullptr;
         void* otherMessages = nullptr;  // the Steam client's copy, read too
-        void* otherUtils = nullptr;
         bool inProcess = false;
         SendFn send = nullptr;
         ReceiveFn receive = nullptr;
         CloseFn close = nullptr;
         AcceptFn accept = nullptr;
         InfoFn info = nullptr;
-        SetIntFn setInt = nullptr;
         std::uint64_t me = 0;
     } g_steam;
 
@@ -188,9 +181,19 @@ namespace
 
     std::unordered_map<std::uint64_t, Peer> g_peers;
     bool g_active = false;
-    bool g_relaySet = false;
     bool g_onlineEnabled = true;
     bool g_settingsRead = false;
+    // The switch as the Armory page last left it, when it was last read, and
+    // whether a change is waiting for the match to end. The applied state
+    // (g_onlineEnabled) deliberately trails it: opening and closing sessions
+    // while CS2 is holding live connections is the state the
+    // networksystem fault came from.
+    bool g_wantEnabled = true;
+    bool g_switchHeld = false;
+    ULONGLONG g_settingsCheckedAtMs = 0;
+    // How often the switch file is looked at: Tick runs per frame, the file is
+    // tiny, and two seconds is well inside "the toggle works after injection".
+    constexpr ULONGLONG SETTINGS_RECHECK_MS = 2000;
     ULONGLONG g_nextScan = 0;
     ULONGLONG g_nextApply = 0;
     ULONGLONG g_nextStatus = 0;
@@ -228,13 +231,17 @@ namespace
         return directory.empty() ? std::string() : directory + "n1ssan-online.json";
     }
 
-    bool ReadSettings(bool& enabled)
+    // The Bridge's Extra Features file: where the Armory page keeps its switches,
+    // and the one a running injection already watches for the other features.
+    std::string FeaturesPath()
     {
-        const std::string path = SettingsPath();
-        if (path.empty())
-            return false;
+        const std::string directory = ArmoryInventory::BridgeDirectory();
+        return directory.empty() ? std::string() : directory + "n1ssan-features.json";
+    }
 
-        HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    bool ReadJsonBody(const char* path, std::string& body)
+    {
+        HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE)
             return false;
@@ -247,12 +254,21 @@ namespace
         if (!ok || read == 0)
             return false;
 
-        const std::string body(text, text + read);
-        const size_t key = body.find("\"enabled\"");
-        if (key == std::string::npos)
+        body.assign(text, text + read);
+        return true;
+    }
+
+    // `<key>: true|false` in a body already read. False when the key or its
+    // boolean is not there, which leaves the caller's other file to answer.
+    bool FlagOf(const std::string& body, const char* key, bool& enabled)
+    {
+        const std::string quoted = std::string("\"") + key + "\"";
+
+        const size_t found = body.find(quoted);
+        if (found == std::string::npos)
             return false;
 
-        const size_t colon = body.find(':', key);
+        const size_t colon = body.find(':', found);
         if (colon == std::string::npos)
             return false;
 
@@ -276,40 +292,102 @@ namespace
         return false;
     }
 
-    void ReadSettingsOnce()
+    // The module's own older file, kept working for a Bridge that has no Online
+    // switch: `{"enabled": false}` there still turns the module off.
+    bool ReadSettings(bool& enabled)
     {
-        if (g_settingsRead)
-            return;
-
         const std::string path = SettingsPath();
         if (path.empty())
-            return;   // the bridge directory is not resolved yet
+            return false;
 
-        g_settingsRead = true;
+        std::string body;
+        if (!ReadJsonBody(path.c_str(), body))
+            return false;
+
+        return FlagOf(body, "enabled", enabled);
+    }
+
+    // What the user wants right now: the Armory page's switch first, the older
+    // module file as the fallback, and neither present means on, as before.
+    bool ReadWanted(bool& enabled)
+    {
+        const std::string features = FeaturesPath();
+
+        if (!features.empty())
+        {
+            std::string body;
+            if (ReadJsonBody(features.c_str(), body) && FlagOf(body, "online", enabled))
+                return true;
+        }
+
+        return ReadSettings(enabled);
+    }
+
+    // Re-read at most every two seconds: Tick runs on the frame path, and a
+    // switch made on the Armory page has to reach the injection that is already
+    // running. The first read still logs, so a session shows what it started
+    // with.
+    void RefreshWanted()
+    {
+        const ULONGLONG now = GetTickCount64();
+
+        if (g_settingsRead && now - g_settingsCheckedAtMs < SETTINGS_RECHECK_MS)
+            return;
+
         bool enabled = true;
 
-        if (ReadSettings(enabled))
-            Log("[online] %s: enabled=%s", path.c_str(), enabled ? "true" : "false");
-        else
-            Log("[online] %s not found: on by default (packet presence only, "
-                "no IP address is shared)", path.c_str());
+        if (!ReadWanted(enabled))
+        {
+            // Neither file is there: the module is on, and only the packet's
+            // presence is shared - no IP address leaves the game.
+            enabled = true;
+        }
 
-        g_onlineEnabled = enabled;
+        const bool first = !g_settingsRead;
+
+        g_settingsRead = true;
+        g_settingsCheckedAtMs = now;
+        g_wantEnabled = enabled;
+
+        if (first)
+            Log("[online] switch read: want=%s (%s is the Armory's Extra Features "
+                "switch, %s is the older fallback; a missing file means on, "
+                "packet presence only, no IP address is shared)",
+                enabled ? "on" : "off", FeaturesPath().c_str(), SettingsPath().c_str());
+    }
+
+    // Applies the switch. Outside a match it takes effect at once: sessions
+    // open and close as a group, which is what "sessions close when Online turns
+    // off" already does. Inside one the live connections are left alone, and the
+    // switch is applied the moment the match ends.
+    void ApplySwitch(bool inMatch)
+    {
+        if (g_wantEnabled == g_onlineEnabled)
+        {
+            g_switchHeld = false;
+            return;
+        }
+
+        if (inMatch)
+        {
+            if (!g_switchHeld)
+            {
+                g_switchHeld = true;
+                Log("[online] switch %s held: a match is running, it applies when "
+                    "the match ends", g_wantEnabled ? "on" : "off");
+            }
+
+            return;
+        }
+
+        g_onlineEnabled = g_wantEnabled;
+        g_switchHeld = false;
+
+        Log("[online] switched %s from the Armory page, no re-injection needed",
+            g_onlineEnabled ? "on" : "off");
     }
 
     // ---- Steam ----
-    bool CallBool(SetIntFn fn, void* self, int config, std::int32_t value)
-    {
-        __try
-        {
-            return fn(self, config, value);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
-
     void* CallGetter(GetInterfaceFn getter)
     {
         if (!getter)
@@ -356,8 +434,6 @@ namespace
         const auto messages = reinterpret_cast<GetInterfaceFn>(
             get("SteamAPI_SteamNetworkingMessages_SteamAPI_v002"));
         const auto user = reinterpret_cast<GetInterfaceFn>(get("SteamAPI_SteamUser_v023"));
-        const auto utils = reinterpret_cast<GetInterfaceFn>(
-            get("SteamAPI_SteamNetworkingUtils_SteamAPI_v004"));
         const auto steamId = reinterpret_cast<SteamIdFn>(
             get("SteamAPI_ISteamUser_GetSteamID"));
         g_steam.send = reinterpret_cast<SendFn>(
@@ -370,8 +446,6 @@ namespace
             get("SteamAPI_ISteamNetworkingMessages_AcceptSessionWithUser"));
         g_steam.info = reinterpret_cast<InfoFn>(
             get("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo"));
-        g_steam.setInt = reinterpret_cast<SetIntFn>(
-            get("SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32"));
 
         if (!messages || !user || !steamId || !g_steam.send || !g_steam.receive ||
             !g_steam.close)
@@ -385,7 +459,6 @@ namespace
             g_steam.messages = messages();
             void* steamUser = user();
             g_steam.me = steamUser ? steamId(steamUser) : 0;
-            g_steam.utils = utils ? utils() : nullptr;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -401,27 +474,21 @@ namespace
         {
             void* gameMessages = CallGetter(reinterpret_cast<GetInterfaceFn>(
                 GetProcAddress(game, "SteamNetworkingMessages_LibV2")));
-            void* gameUtils = CallGetter(reinterpret_cast<GetInterfaceFn>(
-                GetProcAddress(game, "SteamNetworkingUtils_LibV4")));
-
             if (gameMessages && gameMessages != g_steam.messages)
             {
                 g_steam.otherMessages = g_steam.messages;
                 g_steam.messages = gameMessages;
-                g_steam.otherUtils = g_steam.utils != gameUtils ? g_steam.utils : nullptr;
-                g_steam.utils = gameUtils ? gameUtils : g_steam.utils;
                 g_steam.inProcess = true;
             }
         }
 
         g_steam.ok = g_steam.messages && g_steam.me != 0;
 
-        Log("[online] Steam P2P %s through %s (relay settings %s, session accept %s, "
+        Log("[online] Steam P2P %s through %s (session accept %s, "
             "session info %s, your SteamID %llu)",
             g_steam.ok ? "ready" : "not available - off",
             g_steam.inProcess ? "CS2's own networking (the Steam client's read too)"
                               : "the Steam client",
-            g_steam.utils && g_steam.setInt ? "found" : "missing",
             g_steam.accept ? "found" : "missing",
             g_steam.info ? "found" : "missing",
             static_cast<unsigned long long>(g_steam.me));
@@ -429,34 +496,11 @@ namespace
         return g_steam.ok;
     }
 
-    // relay only while online: no peer ever learns your IP address (and you
-    // never learn theirs)
-    void SetRelayOnly(bool on)
-    {
-        if (!g_steam.utils || !g_steam.setInt || g_relaySet == on)
-            return;
-
-        if (g_steam.otherUtils)
-            CallBool(g_steam.setInt, g_steam.otherUtils, CONFIG_ICE_ENABLE,
-                     on ? ICE_DISABLE : ICE_DEFAULT);
-
-        if (CallBool(g_steam.setInt, g_steam.utils, CONFIG_ICE_ENABLE,
-                     on ? ICE_DISABLE : ICE_DEFAULT))
-        {
-            g_relaySet = on;
-            Log("[online] relay only: %s",
-                on ? "no IP address is shared with other players"
-                   : "Steam's P2P settings back to their defaults");
-        }
-    }
-
     int SendTo(std::uint64_t steamId, const std::vector<std::uint8_t>& packet)
     {
-        // Relay only from the first packet that actually goes to a peer: the
-        // setting is global to CS2's networking library, so it is not imposed on
-        // a game that has no session of ours yet.
-        if (!g_relaySet)
-            SetRelayOnly(true);
+        // No ICE setting is written, here or anywhere: CONFIG_ICE_ENABLE is a
+        // global in CS2's own networking library, so writing it reached the
+        // game's Game Coordinator connection as well as ours.
 
         Identity to{};
         to.type = IDENTITY_STEAMID;
@@ -1052,30 +1096,6 @@ namespace
 
         if (g_steam.otherMessages)
             ReceiveFrom(g_steam.otherMessages, now);
-    }
-
-    // The Steam client's copy of the interface, and never CS2's in-process one.
-    //
-    // ResolveSteam puts CS2's copy in `messages` when it finds one (that is where
-    // other players' P2P sessions actually reach us) and moves the client's copy
-    // to `otherMessages`. Outside a match only the client's copy may be read:
-    // CS2's copy is the game's live connection path, and entering it while the
-    // game is still opening its connections is the fault this module was blamed
-    // for (networksystem.dll+0x4C5B4, read of null+0x368, called out of
-    // steamnetworkingsockets.dll) - still firing on the v7.35 session at 00:59,
-    // at the main menu, with no match ever seen. Nothing of ours can be waiting
-    // there before a match: a peer is only known inside one.
-    void ReceiveFromClient(ULONGLONG now)
-    {
-        if (g_steam.inProcess)
-        {
-            if (g_steam.otherMessages)
-                ReceiveFrom(g_steam.otherMessages, now);
-
-            return;
-        }
-
-        ReceiveFrom(g_steam.messages, now);
     }
 
     // Ours out: a hello to every player here (once, then every 30 s), ours to
@@ -1708,22 +1728,22 @@ namespace
         g_peers.clear();
         g_knifeOriginal.clear();
         g_pawns.clear();
-        SetRelayOnly(false);
         g_active = false;
-        Log("[online] off - other players' guns, knives, gloves and agents are "
-            "back to how the game draws them");
+        Log("[online] sessions closed - other players' guns, knives, gloves and "
+            "agents are back to how the game draws them");
     }
 }
 
 bool Online::Enabled()
 {
-    ReadSettingsOnce();
+    RefreshWanted();
     return g_onlineEnabled;
 }
 
 void Online::Tick(uintptr_t localPawn, bool inMatch)
 {
-    ReadSettingsOnce();
+    RefreshWanted();
+    ApplySwitch(inMatch);
 
     const ULONGLONG now = GetTickCount64();
 
@@ -1736,21 +1756,32 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
         return;
     }
 
+    // No call into Steam's networking happens before a match.
+    //
+    // Three sessions died at networksystem.dll+0x4C5B4 (read of null+0x368, out
+    // of steamnetworkingsockets.dll) at the main menu, a second after the
+    // inventory was staged and with no match ever seen: CS2's networking was
+    // still opening its Game Coordinator connection and this module was already
+    // reading its interface (ResolveSteam's getters, and a per-frame receive).
+    // Nothing of ours can be waiting there - a peer only exists inside a match -
+    // so the library is left completely alone until one starts.
+    if (!inMatch)
+    {
+        // A match that just ended: close what it opened, once, and then say
+        // nothing more to Steam until the next one. g_active is false in the
+        // menu, so this runs at most once per match.
+        if (g_active)
+            Stop();
+
+        SetStatus("On - waiting for a match");
+        return;
+    }
+
     const bool steam = ResolveSteam();
 
     if (!g_active && steam)
     {
         g_active = true;
-        // Not SetRelayOnly(true) here any more. That writes CONFIG_ICE_ENABLE
-        // into CS2's *own* copy of Steam's networking (steamnetworkingsockets.dll)
-        // and the setting is global: it applies to every socket that library
-        // holds, the game's Game Coordinator connection included. Doing it the
-        // moment this module turns on - which is at the main menu, while CS2 is
-        // still opening that connection - is what CS2's networking code was doing
-        // when it faulted at the first injection (networksystem.dll+0x4C5B4,
-        // read of null+0x368, called from steamnetworkingsockets.dll). It is set
-        // on the first packet that actually goes to a peer instead, which never
-        // happens before a match.
         Log("[online] on (Phase 7: other n1ssan players' guns, knives, gloves "
             "and agents are painted on your screen only)");
     }
@@ -1758,19 +1789,6 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
     if (!steam)
     {
         SetStatus("Steam P2P isn't available");
-        return;
-    }
-
-    if (!inMatch)
-    {
-        for (auto& [steamId, peer] : g_peers)
-        {
-            (void)steamId;
-            peer.here = false;
-        }
-
-        ReceiveFromClient(now);
-        SetStatus("On - waiting for a match");
         return;
     }
 
@@ -1838,7 +1856,6 @@ void Online::Shutdown()
         }
     }
 
-    SetRelayOnly(false);
     g_peers.clear();
     g_knifeOriginal.clear();
     g_pawns.clear();

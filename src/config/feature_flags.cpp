@@ -136,10 +136,20 @@ namespace FeatureFlags
         // crashed or was killed. One bad round must not cost a user their next
         // one; the next start runs with the writing subsystems off unless the
         // user (or the Launcher) said `"safeMode": false`.
+        //
+        // "Crashed" is not the same as "crashed because of this DLL". A fault
+        // inside panorama.dll or client.dll is the game's, and the 2026-11-30
+        // session that died in panorama.dll+0xD30D0 lost its inventory, skins,
+        // gloves, agents and spray the next start for a fault no part of this
+        // mod can be fixed by turning off. The crash trap records the faulting
+        // module; the blanket stays only for a fault in n1ssan-dll.dll or one
+        // no module owns (a corrupted pointer, which could be ours).
         bool explicitMode = false;
         const bool modeGiven = ReadBool(text, "safeMode", explicitMode);
+        const bool crashed = LogPreviousSessionCrashed();
+        const bool faultWasOurs = LogPreviousSessionFaultWasOurs();
 
-        g_safeMode = modeGiven ? explicitMode : LogPreviousSessionCrashed();
+        g_safeMode = modeGiven ? explicitMode : (crashed && faultWasOurs);
 
         if (g_safeMode)
         {
@@ -148,6 +158,20 @@ namespace FeatureFlags
 
             Log("[modules] SAFE MODE: the previous session did not close cleanly - "
                 "inventory, online, gloves, agents, skins and spray stay off for this session");
+        }
+        else if (!modeGiven && crashed)
+        {
+            if (LogPreviousSessionFaultRecorded())
+            {
+                Log("[modules] the previous session crashed in %s - a game module, "
+                    "not this DLL - so every subsystem stays on",
+                    LogPreviousSessionFaultName());
+            }
+            else
+            {
+                Log("[modules] the previous session ended without a fault record; "
+                    "nothing is attributed to this DLL, so every subsystem stays on");
+            }
         }
 
         Publish();

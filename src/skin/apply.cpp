@@ -889,20 +889,24 @@ namespace
         // every pass. The reference stops after five; so does this.
         constexpr int ID_BACK_MAX_PER_WEAPON = 5;
 
-        // ...but a spent budget must never strand a gun on its real skin, so it is
-        // refilled twice. A different item view on the same address is a different
-        // weapon (CS2 recycles weapon entities) and starts over, which is what
-        // Lootline's "forgotten with the weapon" pruning does. And a gun that has
-        // held its skin for ID_BACK_REFILL_MS is not the every-pass loop this cap
-        // exists for, so a later re-sync gets its five repairs back. What stays
-        // capped is the same view re-sent over and over: 5 rebuilds, then no more
-        // until it has been quiet for the refill window.
-        constexpr uint64_t ID_BACK_REFILL_MS = 20000;
+        // The budget is per window, not "until the gun has been quiet".
+        //
+        // It used to be refilled only after ID_BACK_REFILL_MS with no repair at
+        // all. A gun that keeps its identity across rounds - the one rebought
+        // every round, or the one CS2 re-sends at each round start - therefore
+        // spent its five repairs during the first rounds of a match and then sat
+        // on the real skin for the rest of it until a new weapon entity was
+        // bought: the "the skin only comes back when I buy the gun again"
+        // report. Counting the repairs inside a rolling window keeps the same
+        // ceiling (one rebuild a second, at most five in the window) without
+        // ever stranding the gun.
+        constexpr uint64_t ID_BACK_WINDOW_MS = 20000;
 
         struct IdBackState
         {
             uintptr_t view = 0;
             uint64_t lastMs = 0;
+            uint64_t windowStartMs = 0;
             int times = 0;
             bool capLogged = false;
         };
@@ -913,15 +917,20 @@ namespace
         const uint64_t now = GetTickCount64();
         IdBackState& state = g_idBack[weaponEnt];
 
+        // A different item view on the same address is a different weapon (CS2
+        // recycles weapon entities) and starts over, which is what Lootline's
+        // "forgotten with the weapon" pruning does.
         if (state.view != view)
-            state = IdBackState{ view, 0, 0, false };
+            state = IdBackState{ view, 0, 0, 0, false };
 
         if (state.lastMs != 0 && now - state.lastMs < ID_BACK_INTERVAL_MS)
             return false;
 
-        if (state.lastMs != 0 && now - state.lastMs >= ID_BACK_REFILL_MS)
+        if (state.windowStartMs != 0 &&
+            now - state.windowStartMs >= ID_BACK_WINDOW_MS)
         {
             state.times = 0;
+            state.windowStartMs = now;
             state.capLogged = false;
         }
 
@@ -936,6 +945,9 @@ namespace
 
             return false;
         }
+
+        if (state.windowStartMs == 0)
+            state.windowStartMs = now;
 
         ++state.times;
         state.lastMs = now;

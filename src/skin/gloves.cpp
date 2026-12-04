@@ -455,6 +455,24 @@ void RunGloves(std::uintptr_t pawn)
         g_followUpIndex = 0;
     }
 
+    // A respawn is a new set of arms.
+    //
+    // CS2 rebuilds the player model at the round start and puts its own gloves
+    // back on it, while the write from the respawn frame is already behind that. Nothing
+    // re-armed the follow-up chain afterwards, because it is keyed on the
+    // spawn-time field and that field is ignored on this build (it is forced to
+    // the last good value, so it never looks like a new spawn again). The first
+    // write of the round was therefore the only one - the CT gloves were default
+    // from about the third round on. Health leaving zero is the signal that does
+    // hold up, so it re-arms the chain: 0.4 / 1.2 / 3 s after the spawn, once
+    // CS2 has finished its own round start, the gloves are written again.
+    if (respawned)
+    {
+        g_followUpSpawnTime = spawnTime;
+        g_spawnSeenAt = now;
+        g_followUpIndex = 0;
+    }
+
     bool followUp = false;
     if (customSelection && g_followUpIndex < std::size(FOLLOW_UP_DELAYS_MS) &&
         now - g_spawnSeenAt >= FOLLOW_UP_DELAYS_MS[g_followUpIndex])

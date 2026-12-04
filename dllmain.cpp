@@ -28,6 +28,8 @@
 #include "inventory/auto_accept.h"
 #include "inventory/runtime_mode.h"
 #include "overlay/fps_counter.h"
+// Rada's activation trigger only: the observation code lives in n1ssan-radar.dll.
+#include "rada/trigger.h"
 #include "skin/glove_paintkit_schema.h"
 #include "skin/glove_schema.h"
 
@@ -326,6 +328,24 @@ static DWORD WINAPI InjectThread(LPVOID)
     // Features switch is on. A failure here never affects the skin runtime.
     FpsCounter::Initialize();
 
+    // Rada - the tournament hosting team's observation component. This block is
+    // the entire integration point inside n1ssan-dll.dll: it resolves the sibling
+    // module path and arms a watcher that loads or unloads n1ssan-radar.dll when
+    // the Bridge's authenticated switch file asks for it (src/rada/trigger.cpp).
+    // No observation code is compiled into this DLL, and a failure here - no
+    // component, a refused start, an unreadable switch - leaves Armory exactly as
+    // it was, which is why it sits beside FpsCounter rather than anywhere near
+    // the hook installation path.
+    {
+        std::string radarPath = g_dllPath;
+        const auto separator = radarPath.find_last_of('\\');
+
+        if (separator != std::string::npos)
+            radarPath = radarPath.substr(0, separator + 1) + "n1ssan-radar.dll";
+
+        Rada::Initialize(bridgeDirectory, radarPath);
+    }
+
     // The team select / intro / end of match characters are built from their
     // position's items, not from weapon entities: dress ours as they are built.
     Lineup::Initialize();
@@ -396,7 +416,7 @@ static DWORD WINAPI InjectThread(LPVOID)
 // which duplicates inventory items and crashes the client when a match starts.
 static HANDLE g_instanceMutex = nullptr;
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
@@ -424,6 +444,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         // Clear the session marker first: everything after it is teardown that
         // may not run, and a clean close is exactly what the marker records.
         LogMarkCleanExit();
+
+        // Rada's watcher thread lives in this module, so it must be stopped and
+        // joined before the module is released. Only on explicit unload: during
+        // process exit the loader lock is held, and a watcher inside
+        // LoadLibraryExW could never be joined, so it is called only on explicit
+        // unload and the dying process keeps the thread.
+        if (lpReserved == nullptr)
+            Rada::Shutdown();
 
         if (g_hMinHook) FreeLibrary(g_hMinHook);
     }

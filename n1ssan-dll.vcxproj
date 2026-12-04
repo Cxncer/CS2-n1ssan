@@ -239,6 +239,9 @@
     <ClCompile Include="src\overlay\accept_watch.cpp" />
     <ClCompile Include="src\overlay\fps_counter.cpp" />
     <ClCompile Include="src\overlay\pill_art.cpp" />
+    <!-- Rada's activation trigger only. The observation component is a separate
+         project (development/n1ssan-radar) that this DLL loads at run time. -->
+    <ClCompile Include="src\rada\trigger.cpp" />
     <ClCompile Include="src\online\online.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -288,6 +291,8 @@
     <ClInclude Include="src\overlay\fps_counter.h" />
     <ClInclude Include="src\overlay\n1ssan_mark.h" />
     <ClInclude Include="src\overlay\pill_art.h" />
+    <ClInclude Include="src\rada\rada_interface.h" />
+    <ClInclude Include="src\rada\trigger.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

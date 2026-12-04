@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <io.h>
 #include <fcntl.h>
 #include <string>
@@ -22,16 +23,57 @@ namespace
     FILE* g_logFile = nullptr;
     char g_logPath[MAX_PATH]{};
     char g_sessionMarkerPath[MAX_PATH]{};
+    char g_faultPath[MAX_PATH]{};
 
     // What the previous session's marker said, captured by LogInit before this
     // session's marker replaces it.
     bool g_previousSessionCrashed = false;
+
+    // What the previous session's fatal fault record said, read by the same
+    // pass. `ours` defaults to false: a missing record is not evidence against
+    // this DLL, and only a recorded fault in it (or at an address no module owns)
+    // may switch the writing subsystems off.
+    //
+    // The default used to be true, so any crash that left no record - a kill, a
+    // fail-fast exit, a fault whose handler never ran - turned safe mode on for
+    // the next session. On 2026-12-04 00:27 the only faults in the log were
+    // n1ssan-radar.dll's guarded probes, no record was written, and the next
+    // start turned inventory, skins and gloves off for a crash that was not this
+    // DLL's. A recorded fault still wins over this default.
+    bool g_previousFaultRecorded = false;
+    bool g_previousFaultIsOurs = false;
+    char g_previousFaultName[96] = "an unrecorded fault";
     char g_statusPath[MAX_PATH]{};
     char g_statusDirectory[MAX_PATH]{};
     // The DLL's build id is the overlay stamp, not a second number: a log line
     // and the in-game corner then name the same build, so a code excerpt can be
     // matched to the session it came from.
     constexpr const char* kBuildId = kOverlayVersion;
+
+    /**
+     * True for a module this project ships (n1ssan-dll.dll, n1ssan-radar.dll,
+     * n1ssan-gloves.dll...), whatever directory it was loaded from.
+     *
+     * Each one guards its own reads with __try/__except, so a fault inside one is a
+     * guarded probe, not a crash - the same reason this DLL's own faults are
+     * skipped. The radar lives in its own file, so "module != self" alone was not
+     * enough: on 2026-12-03 its probes were written down as game crashes.
+     */
+    bool IsOwnComponentModule(const char* moduleName)
+    {
+        if (!moduleName || !*moduleName)
+            return false;
+
+        const char* base = moduleName;
+
+        for (const char* c = moduleName; *c; ++c)
+        {
+            if (*c == '\\' || *c == '/')
+                base = c + 1;
+        }
+
+        return _strnicmp(base, "n1ssan-", 7) == 0;
+    }
 
     // ---- buffered writer ----
     //
@@ -52,6 +94,94 @@ namespace
     constexpr uint64_t kLogFlushIntervalMs = 250;
 
     void FlushLogBuffer();
+
+    // ---- fault attribution record ----
+    //
+    // "The previous session crashed" is a different question from "the previous
+    // session crashed because of this DLL". The marker file survives every kind
+    // of death, so it can only answer the first. This small file is written by
+    // the crash trap and names the module the fatal fault was in; the next start
+    // turns safe mode on only when that module is this DLL, or when no module
+    // owns the address (a corrupted function pointer, which is unattributable).
+    // A fault inside panorama.dll or client.dll is the game's: blanket-disabling
+    // inventory, skins and gloves for it costs a session and fixes nothing.
+    bool WriteFaultRecord(const char* module, unsigned long long offset,
+        unsigned long code, bool ours)
+    {
+        if (!g_faultPath[0])
+            return false;
+
+        char text[256]{};
+        sprintf_s(text, sizeof(text),
+            "owner=%s\nmodule=%s\noffset=0x%llX\ncode=0x%08lX\n",
+            ours ? "ours" : "foreign",
+            module && module[0] ? module : "unmapped", offset,
+            code);
+
+        HANDLE file = CreateFileA(g_faultPath, GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+
+        if (file == INVALID_HANDLE_VALUE)
+            return false;
+
+        DWORD written = 0;
+        const bool ok = WriteFile(file, text, static_cast<DWORD>(strlen(text)),
+            &written, nullptr) != 0;
+
+        FlushFileBuffers(file);
+        CloseHandle(file);
+
+        return ok;
+    }
+
+    bool ReadFaultRecord(bool& ours, char* nameOut, size_t nameSize)
+    {
+        if (!g_faultPath[0] || !nameOut || nameSize == 0)
+            return false;
+
+        std::ifstream file(g_faultPath, std::ios::binary);
+
+        if (!file)
+            return false;
+
+        const std::string text((std::istreambuf_iterator<char>(file)),
+            std::istreambuf_iterator<char>());
+
+        if (text.empty())
+            return false;
+
+        const auto field = [&text](const char* key)
+        {
+            const std::string needle = std::string(key) + "=";
+            size_t at = text.find(needle);
+
+            if (at == std::string::npos)
+                return std::string();
+
+            at += needle.size();
+
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos)
+                end = text.size();
+
+            return text.substr(at, end - at);
+        };
+
+        ours = field("owner") == "ours";
+
+        const std::string module = field("module");
+        const std::string offset = field("offset");
+
+        if (module.empty() || module == "unmapped")
+            strcpy_s(nameOut, nameSize, "an unmapped address");
+        else if (offset.empty())
+            strcpy_s(nameOut, nameSize, module.c_str());
+        else
+            sprintf_s(nameOut, nameSize, "%s+%s", module.c_str(), offset.c_str());
+
+        return true;
+    }
 
     void SanitizeStatusField(const char* input, char* output, size_t capacity)
     {
@@ -240,6 +370,21 @@ void LogInit(const std::string& dllPath)
 
     g_previousSessionCrashed = previousSessionHung;
 
+    // The fault record decides whether that crash was this DLL's. Read it before
+    // the marker is rewritten, then remove it so a later session cannot read this
+    // session's evidence as its own.
+    if (sprintf_s(g_faultPath, "%sn1ssanlogs.fault", dir) <= 0)
+        g_faultPath[0] = '\0';
+
+    if (g_faultPath[0])
+    {
+        if (previousSessionHung)
+            g_previousFaultRecorded = ReadFaultRecord(g_previousFaultIsOurs,
+                g_previousFaultName, sizeof(g_previousFaultName));
+
+        DeleteFileA(g_faultPath);
+    }
+
     // One session is tens of thousands of lines; without a cap the file becomes
     // too large to read when a bug report is needed. Keep the previous session
     // as n1ssanlogs.prev.md instead of deleting history outright.
@@ -336,8 +481,17 @@ void LogInit(const std::string& dllPath)
         }
 
         if (previousSessionHung)
+        {
             Log("[session] previous session ended without a clean shutdown (marker %s) - a crash or a forced close",
                 g_sessionMarkerPath);
+
+            if (g_previousFaultRecorded)
+                Log("[session] its fatal fault was in %s (%s)",
+                    g_previousFaultName,
+                    g_previousFaultIsOurs ? "this DLL or nothing mapped" : "a game module");
+            else
+                Log("[session] it recorded no fault, so the fault is unattributable");
+        }
     }
 
     InitializeStatusPath();
@@ -442,11 +596,32 @@ void LogMarkCleanExit()
         DeleteFileA(g_sessionMarkerPath);
         g_sessionMarkerPath[0] = '\0';
     }
+
+    if (g_faultPath[0])
+    {
+        DeleteFileA(g_faultPath);
+        g_faultPath[0] = '\0';
+    }
 }
 
 bool LogPreviousSessionCrashed()
 {
     return g_previousSessionCrashed;
+}
+
+bool LogPreviousSessionFaultWasOurs()
+{
+    return g_previousSessionCrashed && g_previousFaultIsOurs;
+}
+
+bool LogPreviousSessionFaultRecorded()
+{
+    return g_previousFaultRecorded;
+}
+
+const char* LogPreviousSessionFaultName()
+{
+    return g_previousFaultName;
 }
 
 const char* StatusDirectoryPath()
@@ -749,6 +924,46 @@ namespace
             offset = static_cast<unsigned long long>(
                 reinterpret_cast<uintptr_t>(address) -
                 reinterpret_cast<uintptr_t>(module));
+        }
+
+        const char* moduleShort = moduleName;
+        for (const char* c = moduleName; *c; ++c)
+        {
+            if (*c == '\\')
+                moduleShort = c + 1;
+        }
+
+        // Whose fault this was, on disk, while the process can still write.
+        // Safe mode reads it next start: this DLL (or no module at all) keeps
+        // the blanket, a game module does not. Written before the dump, because
+        // a dump that fails must not also cost the attribution.
+        bool ours = true;
+
+        if (module)
+        {
+            HMODULE self = nullptr;
+
+            if (GetModuleHandleExA(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCSTR>(&CrashFilter), &self) && self)
+                ours = module == self;
+        }
+
+        if (WriteFaultRecord(moduleShort, offset, code, ours))
+        {
+            char attribution[320]{};
+
+            sprintf_s(attribution, sizeof(attribution),
+                "[crash] fault attribution: %s+0x%llX (%s)\n",
+                moduleShort[0] ? moduleShort : "unmapped", offset,
+                ours ? "this DLL or nothing mapped" : "a game module");
+
+            AppendCrashLine(attribution);
+        }
+        else
+        {
+            AppendCrashLine("[crash] fault attribution was not recorded\n");
         }
 
         char line[512]{};
@@ -1089,8 +1304,89 @@ namespace
                         selfModule = self;
                 }
 
-                if (selfModule && module != selfModule)
+                if (selfModule && module != selfModule && IsOwnComponentModule(moduleName))
                 {
+                    // Our own second component is not "a game module": its readers
+                    // probe stale pointers inside __try/__except exactly like this
+                    // DLL's do. Recording those made the next start report "crashed
+                    // in n1ssan-radar.dll (a game module)" and wrote a dump per
+                    // session for faults nothing outside the guard ever saw. Noted
+                    // once, never recorded as evidence.
+                    static bool notedOwnProbe = false;
+
+                    if (!notedOwnProbe)
+                    {
+                        notedOwnProbe = true;
+
+                        const char* base = moduleName;
+
+                        for (const char* c = moduleName; *c; ++c)
+                        {
+                            if (*c == '\\' || *c == '/')
+                                base = c + 1;
+                        }
+
+                        char note[512]{};
+
+                        sprintf_s(note, sizeof(note),
+                            "[crash] guarded probe in %s+0x%llX (our component) - not recorded\n",
+                            base, offset);
+
+                        AppendCrashLine(note);
+
+                        // The probe is not evidence against this DLL, but the
+                        // session can still end inside the sibling component
+                        // without the unhandled filter running at all: the
+                        // 2026-12-04 00:27 session died on n1ssan-radar.dll+0xA000
+                        // and left no fault record, so the next start read the
+                        // death as unattributable, turned safe mode on and kept
+                        // skins off for the whole session. Writing the sibling
+                        // name here (owner=foreign: it is not this DLL) gives the
+                        // next start the attribution it was missing. A real crash
+                        // in this DLL overwrites it, and a clean exit deletes it.
+                        WriteFaultRecord(base, offset, code, false);
+                    }
+                }
+
+                if (selfModule && module != selfModule && !IsOwnComponentModule(moduleName))
+                {
+                    // A first-chance fault in a game module is often the last
+                    // thing a session logs. The 2026-12-01 19:59 session died on
+                    // an access violation in rendersystemdx11.dll (stack through
+                    // Steam's gameoverlayrenderer64.dll) and never reached the
+                    // unhandled filter, so nothing was recorded, and the next
+                    // start read the death as "unattributable" and switched
+                    // inventory, skins and gloves off for a fault in the game's
+                    // own renderer. Recording the candidate here costs one small
+                    // write. Only a foreign module is recorded: a fault in this
+                    // DLL that an __except swallows is a guarded probe and must
+                    // not count as evidence against the next session. The
+                    // unhandled filter overwrites this with the fatal fault's own
+                    // attribution, and a clean exit deletes the file.
+                    char shortName[MAX_PATH]{};
+                    {
+                        const char* base = moduleName;
+
+                        for (const char* c = moduleName; *c; ++c)
+                        {
+                            if (*c == '\\')
+                                base = c + 1;
+                        }
+
+                        strcpy_s(shortName, base);
+                    }
+
+                    if (WriteFaultRecord(shortName, offset, code, false))
+                    {
+                        char note[512]{};
+
+                        sprintf_s(note, sizeof(note),
+                            "[crash] fault candidate recorded: %s+0x%llX (a game module)\n",
+                            shortName, offset);
+
+                        AppendCrashLine(note);
+                    }
+
                     static bool dumpedForeignFault = false;
                     char dumpPath[MAX_PATH]{};
 

@@ -100,6 +100,14 @@ namespace ArmoryInventory
     // highest one), so the next projection does not create the used unit again.
     bool RetireConsumedStackUnit(uint64_t consumedId);
 
+    // Records that CS2 has been given this item, and writes the record out.
+    //
+    // Used for an item the runtime creates itself (an unboxed container drop):
+    // the drop is the player's new item now, so the next projection in this
+    // session must not badge it again, and the session after that must read it
+    // as an item that was always in the profile.
+    bool MarkDelivered(uint64_t id);
+
     // Increments every time a new projection is published, so a module holding
     // runtime state per item (the tools' storage units) can re-apply it after
     // an Apply has rewritten the items.

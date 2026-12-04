@@ -1135,6 +1135,74 @@ namespace NativeApply
         std::mutex g_jobsMutex;
         std::vector<Job> g_jobs;
 
+        // A package whose object leaves the cache only once CS2's reveal page
+        // has had it: the id, and the moment it may go.
+        struct RevealRetire
+        {
+            uint64_t id = 0;
+            uint64_t dueMs = 0;
+        };
+
+        std::vector<RevealRetire> g_revealRetires;
+
+        // How long the object is kept. CS2's reveal runs a six-second timer that
+        // is answered by the new found-in-crate item, so the page holds its
+        // subject for that long - the same window the inventory cache gives the
+        // drop before settling it (LootSOCache's CRATE_SETTLE_GRACE_MS).
+        constexpr uint64_t REVEAL_RETIRE_MS = 10000;
+
+        void QueueRevealRetire(uint64_t id)
+        {
+            if (!id)
+                return;
+
+            for (const RevealRetire& entry : g_revealRetires)
+            {
+                if (entry.id == id)
+                    return;   // already waiting
+            }
+
+            g_revealRetires.push_back({ id, NowMs() + REVEAL_RETIRE_MS });
+        }
+
+        // Runs with the other queued work on the main thread: the object the
+        // reveal page was waiting for leaves the cache once the page has had it.
+        void RetireFinishedReveals()
+        {
+            if (g_revealRetires.empty())
+                return;
+
+            const uint64_t now = NowMs();
+            int retired = 0;
+
+            for (size_t index = 0; index < g_revealRetires.size();)
+            {
+                if (now < g_revealRetires[index].dueMs)
+                {
+                    ++index;
+                    continue;
+                }
+
+                const uint64_t id = g_revealRetires[index].id;
+
+                // destruct = false, as the immediate path does it: the object is
+                // taken out of the cache and left alone, so a page that is still
+                // open cannot be pulled out from under.
+                if (LootSOCache::Remove(id, false))
+                {
+                    RememberConsumed(id);
+                    ++retired;
+                }
+
+                g_revealRetires.erase(g_revealRetires.begin() +
+                    static_cast<std::ptrdiff_t>(index));
+            }
+
+            if (retired)
+                Log("[use-tool] %d opened package(s) left the grid after the reveal "
+                    "page had them", retired);
+        }
+
         // CS2's item schema is not readable from this side, so the definition
         // range the Bridge's schema dump gives agents (4613-5602) decides
         // whether a wear request is about a patch. Gloves overlap that range and
@@ -1506,7 +1574,18 @@ namespace NativeApply
                 const bool toolRemoved = LootSOCache::Remove(job.toolId, false);
                 Log("[use-tool] consumed charm item %016llX removal=%s",
                     static_cast<unsigned long long>(job.toolId), toolRemoved ? "SUCCESS" : "FAILED");
-                if (toolRemoved) RememberConsumed(job.toolId);
+                if (toolRemoved)
+                {
+                    RememberConsumed(job.toolId);
+                    // The charm item is gone from the grid now, but the instance
+                    // stays in the profile, so the next projection makes it
+                    // again until the Bridge has merged the applied charm (and
+                    // the retire then leaves it out). That re-creation must be
+                    // silent: a charm added this session was badged new, and
+                    // without this record CS2 showed it as a new item again
+                    // right after it went onto the weapon.
+                    ArmoryInventory::MarkDelivered(job.toolId);
+                }
                 // A charm is not spent by hanging it on a weapon: CS2 gives it
                 // back when it is detached, and so does Lootline (unboxer.cpp
                 // FinishCharmJobs creates the charm item again rather than
@@ -1629,8 +1708,33 @@ namespace NativeApply
                 return false;
             }
 
-            const bool caseRemoved = LootSOCache::Remove(job.caseId, false);
+            // A package opened as its own tool (no separate key): CS2's reveal
+            // page binds to the item the tool acted on, and here that item is the
+            // package itself. Taking it out of the cache while the page is still
+            // open is what left the page with nothing to draw - the black reveal
+            // the player sees until they close it, after which the skin is in
+            // the grid because that is the drop, already created above. Keeping
+            // the package object for the length of the reveal and retiring it
+            // after is the whole fix. A keyed case is a different item from its
+            // drop, so it leaves straight away, as before.
+            const bool selfTool = job.keyId == 0;
+
+            bool caseRemoved = false;
+
+            if (selfTool)
+                QueueRevealRetire(job.caseId);
+            else
+                caseRemoved = LootSOCache::Remove(job.caseId, false);
+
             const bool keyRemoved = job.keyId == 0 || LootSOCache::Remove(job.keyId, false);
+            // The drop has now been given to CS2: record it as delivered the moment
+            // it is created, not only at the next adoption. The Bridge writes it
+            // into the profile afterwards, and the projection that follows would
+            // otherwise see an unknown id and badge the item the player has already
+            // unboxed as new again; in the next session it must read as an item
+            // that was always in the profile.
+            ArmoryInventory::MarkDelivered(drop.id);
+
             if (caseRemoved) RememberConsumed(job.caseId);
             if (job.keyId && keyRemoved) RememberConsumed(job.keyId);
 
@@ -1659,7 +1763,7 @@ namespace NativeApply
                 rolled.rarity, rolled.wear, rolled.seed,
                 rolled.statTrak ? " StatTrak" : "", rolled.souvenir ? " Souvenir" : "",
                 static_cast<unsigned long long>(drop.id),
-                caseRemoved ? "used up" : "NOT removed", keyRemoved ? "used up" : "NOT removed",
+                selfTool ? "kept for the reveal" : (caseRemoved ? "used up" : "NOT removed"), keyRemoved ? "used up" : "NOT removed",
                 notified ? "told" : "NOT told");
             return true;
         }
@@ -1710,6 +1814,8 @@ namespace NativeApply
 
             for (const Job& job : due)
                 RunJob(job);
+
+            RetireFinishedReveals();
 
             g_inJobs.store(false);
         }

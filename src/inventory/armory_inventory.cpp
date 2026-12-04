@@ -103,10 +103,21 @@ namespace
     std::vector<ArmoryItem> g_staged;
     std::vector<ArmoryItem> g_inventoryItems;
     std::atomic<bool> g_pending{ false };
+    // A replacement is retried after a failure instead of being dropped. A
+    // projection that failed once (the item type cache was rebuilt while the map
+    // loaded, say) used to stay unapplied until the Bridge rewrote the file: the
+    // watcher sees identical bytes and stages nothing, so the profile could miss
+    // its items for the whole session - the "sometimes the skins are not there"
+    // report. The gate keeps a hard failure from spinning on the game thread.
+    std::atomic<uint64_t> g_adoptionRetryAtMs{ 0 };
+    constexpr int MAX_ADOPTION_ATTEMPTS = 8;
+    constexpr uint64_t ADOPTION_RETRY_MS = 5000;
     std::atomic<uint64_t> g_adoptionGeneration{ 0 };
     std::string g_path;
     std::string g_profileId;
     int         g_inventoryRevision = 0;
+    // Failures in a row for the staged projection; game thread only.
+    int         g_adoptionAttempts = 0;
 
     // All guarded by g_mutex.
     std::vector<EquipmentAssignment> g_assignments;
@@ -862,16 +873,34 @@ namespace ArmoryInventory
                     continue;
                 }
 
-                lastWrite = info.ftLastWriteTime;
-                lastSize = size.QuadPart;
-                haveBaseline = true;
-
                 std::string text;
                 if (!ReadFileText(g_path, text))
                 {
-                    Log("[armory-inventory] reload skipped: file unreadable");
+                    // The baseline is NOT recorded here. At startup the Bridge
+                    // is often rewriting this document at the same moment the
+                    // watcher first reads it; a read that loses that race used to
+                    // record the timestamp anyway, and every later poll then saw
+                    // an unchanged file and skipped it - the profile's items
+                    // never arrived that session, which is "sometimes the skins
+                    // are not there" after injection.
+                    Log("[armory-inventory] reload skipped: file unreadable (retrying)");
                     continue;
                 }
+
+                std::vector<ArmoryItem> items;
+                std::string profileId;
+                int inventoryRevision = 0;
+                if (!ParseItems(text, items, profileId, inventoryRevision))
+                {
+                    Log("[armory-inventory] reload skipped: malformed inventory document (retrying)");
+                    continue;
+                }
+
+                // Only a document that was read and parsed is treated as this
+                // file's content; anything else is retried on the next poll.
+                lastWrite = info.ftLastWriteTime;
+                lastSize = size.QuadPart;
+                haveBaseline = true;
 
                 // The Bridge re-projects this document after every Armory read
                 // or merge, and a rewrite gets a new timestamp even when the
@@ -881,15 +910,6 @@ namespace ArmoryInventory
                 // stutter. Content decides, not the timestamp.
                 if (text == lastAppliedText)
                     continue;
-
-                std::vector<ArmoryItem> items;
-                std::string profileId;
-                int inventoryRevision = 0;
-                if (!ParseItems(text, items, profileId, inventoryRevision))
-                {
-                    Log("[armory-inventory] reload skipped: malformed inventory document");
-                    continue;
-                }
 
                 lastAppliedText = text;
 
@@ -904,6 +924,9 @@ namespace ArmoryInventory
                     g_staged = std::move(items);
                 }
 
+                // A fresh projection is the user's word: attempt it at once,
+                // even when the previous one ended in a retry wait.
+                g_adoptionRetryAtMs.store(0, std::memory_order_release);
                 g_pending.store(true, std::memory_order_release);
                 Log("[armory-inventory] staged %zu items (applies outside an active match)", count);
             }
@@ -1093,6 +1116,38 @@ namespace ArmoryInventory
         }
     }
 
+    // The record under g_mutex: an item the runtime hands to CS2 outside an
+    // adoption (the drop of an unboxed case, a charm that went onto a weapon)
+    // counts as delivered from the moment CS2 receives it, so it is badged new
+    // exactly once - in the session that gave it.
+    bool MarkDeliveredLocked(uint64_t id)
+    {
+        if (!id)
+            return false;
+
+        LoadDelivered();
+
+        if (g_delivered.ids.insert(id).second)
+            g_delivered.dirty = true;
+
+        // Saved straight away: the session can end before the next adoption, and
+        // a drop that is not in the record would come back as new next time.
+        SaveDelivered();
+
+        return g_delivered.ids.count(id) != 0;
+    }
+
+    // Public form of the same record, for callers that do not already hold the
+    // lock (AdoptPending does, and calls the locked form above).
+    bool MarkDelivered(uint64_t id)
+    {
+        if (!id)
+            return false;
+
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return MarkDeliveredLocked(id);
+    }
+
     // True when CS2 has already been given this item, however its id moved.
     //
     // The delivered record is the normal answer. An item whose id changed under
@@ -1114,6 +1169,10 @@ namespace ArmoryInventory
     void AdoptPending()
     {
         if (!g_pending.load(std::memory_order_acquire))
+            return;
+
+        const uint64_t retryAt = g_adoptionRetryAtMs.load(std::memory_order_acquire);
+        if (retryAt != 0 && GetTickCount64() < retryAt)
             return;
 
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1239,6 +1298,13 @@ namespace ArmoryInventory
                 if (applied != appliedCharmKits.end())
                 {
                     appliedCharmKits.erase(applied);
+
+                    // The charm has been handed to CS2 (it hangs on the weapon
+                    // now), so it is delivered even though its grid object is
+                    // left out. Without this record the detached charm came back
+                    // through the new-Armory projection as a never-delivered
+                    // item - the "my applied charm is a new item again" popup.
+                    MarkDeliveredLocked(item.id);
 
                     if (LootSOCache::HasItem(item.id))
                         LootSOCache::Remove(item.id);
@@ -1379,15 +1445,23 @@ namespace ArmoryInventory
             }
 
             LootSOCache::NewItem request{};
-            // Never created as CS2's "new" item. The new bit replaces the
-            // inventory position with one shared value, and every Armory item
-            // that carried it landed in the same slot - CS2 then falls back to
-            // its own order and the whole set sinks under the default items,
-            // which is the "N1ssan is still at the bottom" report. A real
-            // position from NextPosition() is what puts each item in its place,
-            // newest last. `allowNew` still guards the burst above; it no longer
-            // decides the position.
-            request.pickup = 0;
+            // Only an item this session has not given CS2 before arrives as
+            // CS2's "new" item, and only while the whole batch is small
+            // (`allowNew`, the MAX_NEW_AT_ONCE gate above). Anything the
+            // delivered record already carries - the profile as it stood in the
+            // previous session - keeps a real position from NextPosition(),
+            // because the new bit replaces the position with one shared value:
+            // items badged in bulk all land in the same slot, CS2 then falls
+            // back to its own order and the whole set sinks under the default
+            // items ("N1ssan is still at the bottom"), and a hundred arrivals
+            // at once is what the network thread faulted on. A session-new
+            // item takes PICKUP_PURCHASED, a pickup CS2 knows, so the native
+            // new-item popup names that one and nothing else.
+            const bool badgeNew =
+                allowNew && !DeliveredBefore(item, PriorIdFor(item));
+
+            request.pickup = badgeNew ? LootSOCache::PICKUP_PURCHASED : 0;
+
             request.id = item.id;
             request.definition = item.definition;
             request.quality = item.quality;
@@ -1445,10 +1519,31 @@ namespace ArmoryInventory
             Log("[armory-inventory] replacement aborted; staged=%zu created=%zu rollback=%d rollbackFailed=%d",
                 g_staged.size(), createdIds.size(), rolledBack, rollbackFailed);
 
+            // Keeping the staged set means the same profile is attempted again
+            // after a short wait. The watcher will not stage identical bytes a
+            // second time, so dropping the projection here is what left a whole
+            // session without its items.
             if (!notReady)
             {
-                g_staged.clear();
-                g_pending.store(false, std::memory_order_release);
+                ++g_adoptionAttempts;
+
+                if (g_adoptionAttempts >= MAX_ADOPTION_ATTEMPTS)
+                {
+                    Log("[armory-inventory] replacement gave up after %d attempts; the next Apply stages it again",
+                        g_adoptionAttempts);
+                    g_adoptionAttempts = 0;
+                    g_adoptionRetryAtMs.store(0, std::memory_order_release);
+                    g_staged.clear();
+                    g_pending.store(false, std::memory_order_release);
+                }
+                else
+                {
+                    g_adoptionRetryAtMs.store(GetTickCount64() + ADOPTION_RETRY_MS,
+                        std::memory_order_release);
+                    Log("[armory-inventory] replacement will retry in %llu ms (attempt %d/%d)",
+                        static_cast<unsigned long long>(ADOPTION_RETRY_MS),
+                        g_adoptionAttempts, MAX_ADOPTION_ATTEMPTS);
+                }
             }
             return;
         }
@@ -1476,6 +1571,9 @@ namespace ArmoryInventory
         Log("[armory-inventory] replacement committed: desired=%zu created=%zu retained=%zu removed=%d removeFailed=%d",
             desiredIds.size(), createdIds.size(), desiredIds.size() - createdIds.size(),
             removed, removeFailed);
+
+        g_adoptionAttempts = 0;
+        g_adoptionRetryAtMs.store(0, std::memory_order_release);
 
         // Everything the committed projection carries has now reached CS2: the
         // next Apply or start must not call it new again.
