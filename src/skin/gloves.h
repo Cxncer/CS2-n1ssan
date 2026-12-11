@@ -9,6 +9,12 @@ void RunGloves(uintptr_t pawn);
 // Reset all glove state. Called on round transitions.
 void ResetGloves();
 
+// A system replaced the pawn's model - the agent swap, the stage-6 refresh swap -
+// and took the glove bodygroup with it. The glove routine cannot see that from
+// the item view, which still reads as applied, so it is told here and re-dresses
+// on the next tick.
+void NotifyGloveModelRebuild(std::uintptr_t pawn);
+
 bool GloveAppliedThisTick();
 
 // True when this tick's apply changed which gloves are worn (definition or

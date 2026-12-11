@@ -59,6 +59,27 @@ namespace ArmoryInventory
     bool HasPending();
     void AdoptPending();
     bool HasItems();
+
+    // Progress of the inventory work the in-game loading pill shows. `staged`
+    // is a projection waiting to be applied, `active` a replacement pass running
+    // right now, and applied/total the staged items that pass has worked
+    // through. Read from the render thread: atomics only, never the lock.
+    struct LoadingProgress
+    {
+        bool staged = false;
+        bool active = false;
+        int  applied = 0;
+        int  total = 0;
+    };
+    LoadingProgress Progress();
+
+    // The equipment half of the same run. The native Loadout restore that follows
+    // a committed replacement is part of "the skins are in", so the pill keeps
+    // filling while CS2's own slots are put back: Extend adds the slots to the
+    // total, Advance counts one of them done, Finish ends the run.
+    void LoadingExtend(int slots);
+    void LoadingAdvance(int slots);
+    void LoadingFinish();
     bool GetTargetForItemId(uint64_t itemId, TargetSkin& target);
 
     // The id the projection gives an item with these values.

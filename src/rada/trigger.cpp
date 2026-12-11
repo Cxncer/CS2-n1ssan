@@ -49,6 +49,7 @@ namespace
     std::string g_agent;
 
     std::atomic<bool> g_watcherRunning{ false };
+    std::atomic<bool> g_watcherExited{ true };
     std::atomic<bool> g_reportedMissing{ false };
 
     // Wakes the watcher out of its interval so Shutdown waits for the thread
@@ -73,6 +74,18 @@ namespace
     {
         ~WatcherRelease()
         {
+            // Detaching a watcher that is mid-LoadLibraryExW or mid-FreeLibrary
+            // releases this module's code out from under a thread the loader is
+            // still using: the fault lands on the next instruction it executes,
+            // and the game dies on the way out. Ask it to stop, give it a
+            // bounded moment to leave the loader, then let go.
+            g_watcherRunning.store(false);
+            g_wake.notify_all();
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!g_watcherExited.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
             if (g_watcher.joinable())
                 g_watcher.detach();
         }
@@ -222,6 +235,8 @@ namespace
 
     void Watcher()
     {
+        g_watcherExited.store(false);
+
         std::unique_lock lock(g_mutex);
 
         while (g_watcherRunning.load())
@@ -245,6 +260,8 @@ namespace
             g_wake.wait_for(lock, std::chrono::milliseconds(500),
                 [] { return !g_watcherRunning.load(); });
         }
+
+        g_watcherExited.store(true);
     }
 }
 

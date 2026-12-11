@@ -1,8 +1,8 @@
 // n1ssan-dll / src/config/feature_flags.cpp
 //
-// One small JSON reader, because the question is small: six booleans and a safe
-// mode. A key that is not there is left at its default (on), and a malformed
-// value is reported and ignored rather than guessed at.
+// One small JSON reader, because the question is small: six booleans. A key that
+// is not there is left at its default (on), and a malformed value is reported
+// and forgotten rather than guessed at.
 
 #include "config/feature_flags.h"
 
@@ -24,7 +24,6 @@ namespace
     };
 
     bool g_enabled[MODULE_COUNT] = { true, true, true, true, true, true };
-    bool g_safeMode = false;
     char g_summary[128] = "not loaded";
     char g_disabled[128] = "none";
 
@@ -107,8 +106,6 @@ namespace FeatureFlags
         for (int i = 0; i < MODULE_COUNT; ++i)
             g_enabled[i] = true;
 
-        g_safeMode = false;
-
         std::string text;
 
         if (!configDirectory.empty())
@@ -132,47 +129,12 @@ namespace FeatureFlags
                 g_enabled[i] = value;
         }
 
-        // Safe mode: the previous session did not clear its marker, so it
-        // crashed or was killed. One bad round must not cost a user their next
-        // one; the next start runs with the writing subsystems off unless the
-        // user (or the Launcher) said `"safeMode": false`.
-        //
-        // "Crashed" is not the same as "crashed because of this DLL". A fault
-        // inside panorama.dll or client.dll is the game's, and the 2026-11-30
-        // session that died in panorama.dll+0xD30D0 lost its inventory, skins,
-        // gloves, agents and spray the next start for a fault no part of this
-        // mod can be fixed by turning off. The crash trap records the faulting
-        // module; the blanket stays only for a fault in n1ssan-dll.dll or one
-        // no module owns (a corrupted pointer, which could be ours).
-        bool explicitMode = false;
-        const bool modeGiven = ReadBool(text, "safeMode", explicitMode);
-        const bool crashed = LogPreviousSessionCrashed();
-        const bool faultWasOurs = LogPreviousSessionFaultWasOurs();
-
-        g_safeMode = modeGiven ? explicitMode : (crashed && faultWasOurs);
-
-        if (g_safeMode)
-        {
-            for (int i = 0; i < MODULE_COUNT; ++i)
-                g_enabled[i] = false;
-
-            Log("[modules] SAFE MODE: the previous session did not close cleanly - "
-                "inventory, online, gloves, agents, skins and spray stay off for this session");
-        }
-        else if (!modeGiven && crashed)
-        {
-            if (LogPreviousSessionFaultRecorded())
-            {
-                Log("[modules] the previous session crashed in %s - a game module, "
-                    "not this DLL - so every subsystem stays on",
-                    LogPreviousSessionFaultName());
-            }
-            else
-            {
-                Log("[modules] the previous session ended without a fault record; "
-                    "nothing is attributed to this DLL, so every subsystem stays on");
-            }
-        }
+        // Nothing switches a subsystem off but this file. There is no safe mode
+        // any more: a previous session that died left the next one booting with
+        // inventory, skins, gloves, agents and spray on. An unattributed crash
+        // used to blanket-disable all of them, and the skin a clean start was
+        // supposed to inject never arrived. The crash trap still records who
+        // faulted; it no longer decides what runs.
 
         Publish();
 
@@ -186,11 +148,6 @@ namespace FeatureFlags
     {
         const int index = static_cast<int>(module);
         return index >= 0 && index < MODULE_COUNT ? g_enabled[index] : true;
-    }
-
-    bool SafeMode()
-    {
-        return g_safeMode;
     }
 
     const char* Summary()

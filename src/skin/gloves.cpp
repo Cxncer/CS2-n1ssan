@@ -11,6 +11,7 @@
 #include "sdk/handles.h"
 #include "sdk/item_view.h"
 #include "skin/glove_attribute_manager.h"
+#include "skin/glove_model_refresh.h"
 #include "skin/glove_paintkit_schema.h"
 
 #include <algorithm>
@@ -25,9 +26,29 @@ namespace
     constexpr std::uint16_t DEFAULT_CT_GLOVES = 5029;
     constexpr int APPLY_FRAMES = 4;
     constexpr int CLEAR_FRAMES = 2;
-    constexpr std::uint64_t OWN_FLAG_FRAMES = 3;
     constexpr std::uint64_t FOLLOW_UP_DELAYS_MS[] = { 400, 1200, 3000 };
     constexpr std::uint64_t VERIFY_INTERVAL_MS = 1000;
+
+    // A rebuilt model is looked for on a slower cadence than the attribute
+    // heartbeat: reading the model name walks the scene node and pulls a string.
+    constexpr std::uint64_t MODEL_VERIFY_INTERVAL_MS = 1500;
+
+    // How long a rebuild the agent / refresh paths reported is still worth acting on.
+    constexpr std::uint64_t MODEL_REBUILD_GRACE_MS = 2500;
+
+    // Frames the game gets to consume m_bNeedToReApplyGloves after we raise it.
+    constexpr std::uint64_t FLAG_CONSUME_GRACE_FRAMES = 4;
+
+    // A raise of m_bNeedToReApplyGloves this soon after our own write is still
+    // ours. Anything later is the game asking for a rebuild on its own, which is
+    // the signal the proven changer treats as "the gloves were reset".
+    constexpr std::uint64_t OWN_FLAG_FRAMES = 3;
+
+    // Selling a defuse kit leaves the gloves CS2 draws on its rebuilt model on
+    // the skeleton, and re-applying alone does not put ours back - the player
+    // model has to be swapped for one frame so the game raises the reapply flag
+    // itself. The swap is asked for this long after the sale.
+    constexpr std::uint64_t KIT_SOLD_REFRESH_DELAY_MS = 200;
 
     bool g_appliedCustomGloves = false;
     bool g_appliedThisTick = false;
@@ -43,11 +64,38 @@ namespace
     int g_updateFrames = 0;
     int g_clearFrames = 0;
     std::uint64_t g_frame = 0;
-    std::uint64_t g_lastWriteFrame = 0;
     float g_followUpSpawnTime = -1.0f;
     std::uint64_t g_spawnSeenAt = 0;
     std::size_t g_followUpIndex = 0;
     std::uint64_t g_lastVerifyMs = 0;
+
+    // m_bNeedToReApplyGloves ownership. The byte belongs to us the moment we
+    // write it; only the game clearing it can make the next raise a reset of
+    // ours to answer.
+    bool g_flagIsOurs = false;
+    std::uint64_t g_flagClearFrame = 0;
+
+    // Frame of the last write we made to the glove item (apply or clear). A raise
+    // more than OWN_FLAG_FRAMES later is the game's, not ours.
+    std::uint64_t g_lastWriteFrame = 0;
+
+    // Defuse kit bought / sold. A new spawn starts over, because dying with a kit
+    // is not selling it.
+    bool g_haveDefuserState = false;
+    bool g_lastHasDefuser = false;
+    std::uint64_t g_kitRefreshAt = 0;
+    std::uintptr_t g_kitSoldPawn = 0;
+
+    // The pawn's model name. A rebuild - the agent swap, the stage-6 refresh
+    // swap, CS2's own round start - puts its own gloves back on the skeleton
+    // while every field the reset checks read still looks applied.
+    std::uintptr_t g_modelNamePawn = 0;
+    std::string g_modelName;
+    std::uint64_t g_lastModelCheckMs = 0;
+
+    // Set by NotifyGloveModelRebuild() for a pawn whose model we know changed.
+    std::uintptr_t g_rebuildPawn = 0;
+    std::uint64_t g_rebuildAtMs = 0;
 
     // Spawn-time guard. On this build the field can hold a nonsense value (the
     // log showed 1.4e34) or a number that climbs every frame. Treating either as
@@ -65,6 +113,17 @@ namespace
     std::uint16_t g_appliedDefinition = 0;
     std::uint8_t g_appliedTeam = 0xFF;
     bool g_identityChanged = false;
+
+    // Once-per-change log de-duplication. Hoisted out of their functions so a
+    // pawn reset can clear them: left standing they silence the first report of
+    // every later match, which is exactly when a regression has to be seen.
+    int g_lastArmoryLogMatch = -1;
+    std::uint8_t g_lastArmoryLogTeam = 0xFF;
+    std::uint16_t g_lastArmoryLogDefinition = 0;
+    int g_lastReportedKit = -1;
+    std::uint64_t g_lastRebuildLogMs = 0;
+    bool g_rebuildFlagReported = false;
+    std::uint8_t g_lastUnresolvedTeam = 0xFF;
 
     // 0 = dead, 1 = alive, 0xFF = not known yet. Death -> alive is the respawn
     // signal this build can trust; the spawn-time field cannot provide it.
@@ -113,9 +172,86 @@ namespace
     }
 
 
+    // Whether the pawn is carrying a defuse kit. False both when the field
+    // cannot be resolved and when the kit is genuinely gone, so callers only act
+    // on an observed transition rather than on a single read.
+    //
+    // A silent false is the worst outcome here: the kit edge is a transition, so a
+    // read that always fails looks exactly like a pawn that never buys a kit, and
+    // no log line says so. The first read per pawn therefore reports what was
+    // actually seen - the pointer, the offset it came from and the raw byte - so
+    // an unreadable services pointer can be told apart from a kit that is gone.
+    std::uintptr_t g_defuserProbePawn = 0;
+
+    bool HasDefuser(std::uintptr_t pawn)
+    {
+        if (!g_off.PAWN_ItemServices || !g_off.ISVC_HasDefuser)
+            return false;
+
+        std::uintptr_t services = 0;
+        if (!SafeReadQword(pawn + g_off.PAWN_ItemServices, services) ||
+            services < 0x10000)
+        {
+            if (pawn != g_defuserProbePawn)
+            {
+                g_defuserProbePawn = pawn;
+                Log("[glove-runtime] m_pItemServices unreadable at 0x%llX (services=0x%llX); kit triggers stay off for this pawn",
+                    static_cast<unsigned long long>(g_off.PAWN_ItemServices),
+                    static_cast<unsigned long long>(services));
+            }
+
+            return false;
+        }
+
+        std::uint8_t defuser = 0;
+        const bool read = SafeReadU8(services + g_off.ISVC_HasDefuser, defuser);
+
+        if (!read && pawn != g_defuserProbePawn)
+        {
+            g_defuserProbePawn = pawn;
+            Log("[glove-runtime] m_bHasDefuser unreadable at services=0x%llX + 0x%llX; kit triggers stay off for this pawn",
+                static_cast<unsigned long long>(services),
+                static_cast<unsigned long long>(g_off.ISVC_HasDefuser));
+        }
+
+        return read && defuser != 0;
+    }
+
     bool FlagForRebuild(std::uintptr_t pawn)
     {
-        return SafeWriteU8(pawn + g_off.PAWN_NeedReapplyGloves, 1);
+        if (!g_off.PAWN_NeedReapplyGloves)
+        {
+            // Every apply ends here, so without this byte nothing the game does
+            // after our write is ever asked to rebuild.
+            if (!g_rebuildFlagReported)
+            {
+                g_rebuildFlagReported = true;
+                Log("[glove-runtime] m_bNeedToReApplyGloves unresolved; the game will not rebuild the gloves");
+            }
+
+            return false;
+        }
+
+        if (!SafeWriteU8(pawn + g_off.PAWN_NeedReapplyGloves, 1))
+            return false;
+
+        // Ours from here on, and it has to be cleared again once the game has had
+        // its chance to consume it - otherwise the byte sits at 1 for the rest of
+        // the match and the next real raise can no longer be told from ours.
+        g_flagIsOurs = true;
+        g_flagClearFrame = g_frame + FLAG_CONSUME_GRACE_FRAMES;
+
+        return true;
+    }
+
+    // The pawn's model name, empty when it cannot be read.
+    std::string ReadModelName(std::uintptr_t pawn)
+    {
+        std::string name;
+
+        GloveModelRefresh::PawnModelName(reinterpret_cast<void*>(pawn), name);
+
+        return name;
     }
 
     bool ClearGloveItem(std::uintptr_t pawn, std::uintptr_t item)
@@ -147,17 +283,15 @@ namespace
         // A kit whose name isn't in the game's paint kit map keeps whatever name
         // the generated record carried, and the material for it never resolves
         // (the glove model then waits forever - black beads). Logged once a kit.
-        static int lastReportedKit = -1;
-
         if (result)
         {
             const char* expected = GlovePaintKitSchema::GetName(paintKit);
             const bool repaired = GlovePaintKitSchema::RepairGeneratedName(
                 static_cast<GlovePaintKitRecord*>(result), paintKit);
 
-            if (paintKit != lastReportedKit)
+            if (paintKit != g_lastReportedKit)
             {
-                lastReportedKit = paintKit;
+                g_lastReportedKit = paintKit;
 
                 const char* generated =
                     static_cast<GlovePaintKitRecord*>(result)->m_Name;
@@ -168,9 +302,9 @@ namespace
                     generated ? generated : "");
             }
         }
-        else if (paintKit != lastReportedKit)
+        else if (paintKit != g_lastReportedKit)
         {
-            lastReportedKit = paintKit;
+            g_lastReportedKit = paintKit;
             Log("[gloves] paint kit %d: no record generated", paintKit);
         }
 
@@ -262,18 +396,14 @@ namespace
         std::uint16_t definition,
         const std::string& detail)
     {
-        static int lastMatch = -1;
-        static std::uint8_t lastTeam = 0xFF;
-        static std::uint16_t lastDefinition = 0;
-
         const int current = static_cast<int>(match);
-        if (current == lastMatch && team == lastTeam &&
-            definition == lastDefinition)
+        if (current == g_lastArmoryLogMatch && team == g_lastArmoryLogTeam &&
+            definition == g_lastArmoryLogDefinition)
             return;
 
-        lastMatch = current;
-        lastTeam = team;
-        lastDefinition = definition;
+        g_lastArmoryLogMatch = current;
+        g_lastArmoryLogTeam = team;
+        g_lastArmoryLogDefinition = definition;
 
         const char* teamLabel =
             (team == 2) ? "T" : (team == 3) ? "CT" : "unknown";
@@ -411,6 +541,16 @@ void RunGloves(std::uintptr_t pawn)
     const bool customSelection = (armoryMode || g_enabled) && definition != 0;
     if (!customSelection)
     {
+        // Nothing custom resolved for this team: the game's own gloves are the
+        // answer. Said once per team instead of silently, because a team that
+        // never gets here is the "default gloves on CT" report from the other end.
+        if (g_appliedCustomGloves && g_lastUnresolvedTeam != team)
+        {
+            g_lastUnresolvedTeam = team;
+            Log("[glove-runtime] no custom gloves for team %u; leaving the game's",
+                team);
+        }
+
         if (!g_appliedCustomGloves)
             return;
         definition = DefaultDefinition(team);
@@ -440,8 +580,31 @@ void RunGloves(std::uintptr_t pawn)
     SafeReadU8(item + g_off.EIV_Initialized, initialized);
     SafeReadU32(item + g_off.EIV_ItemIDHigh, itemIdHigh);
 
-    const bool flagRaisedByGame = needReapply &&
-        g_frame - g_lastWriteFrame > OWN_FLAG_FRAMES;
+    // m_bNeedToReApplyGloves ownership.
+    //
+    // The old test read the byte's level - "set, and more than three frames since
+    // we last wrote" - as "the game raised it". After our own apply that is true
+    // again about every fourth frame for as long as the byte stays set, so the
+    // whole item view and the flag were rewritten continuously while CS2 was
+    // rebuilding the glove model from them: the flicker, and the windows in which
+    // the view is mid-write when the game reads it.
+    //
+    // Now only a raise we did not make counts as a reset, and a byte that is
+    // still ours four frames after the write is one this build never consumes -
+    // it is cleared, so the next raise is an edge again.
+    if (!needReapply)
+    {
+        g_flagIsOurs = false;
+    }
+    else if (g_flagIsOurs && g_frame >= g_flagClearFrame)
+    {
+        g_flagIsOurs = false;
+        SafeWriteU8(pawn + g_off.PAWN_NeedReapplyGloves, 0);
+        needReapply = 0;
+    }
+
+    const bool flagRaisedByGame = needReapply != 0 && !g_flagIsOurs &&
+        g_frame > g_lastWriteFrame + OWN_FLAG_FRAMES;
     const std::uint32_t expectedIdHigh =
         IsDefaultDefinition(definition) ? 0u : 0xFFFFFFFFu;
     const bool itemWasReset = customSelection &&
@@ -481,6 +644,61 @@ void RunGloves(std::uintptr_t pawn)
         ++g_followUpIndex;
     }
 
+    // Defuse kit bought / sold. A new pawn starts the tracking over, because dying
+    // with a kit is not selling it.
+    if (pawnChanged)
+    {
+        g_haveDefuserState = false;
+        g_kitRefreshAt = 0;
+        g_kitSoldPawn = 0;
+    }
+
+    const bool hasDefuser = HasDefuser(pawn);
+    const bool kitChanged = g_haveDefuserState && hasDefuser != g_lastHasDefuser;
+
+    g_lastHasDefuser = hasDefuser;
+    g_haveDefuserState = true;
+
+    bool modelSwapFollowUp = false;
+
+    if (customSelection && kitChanged)
+    {
+        Log("[glove-runtime] defuse kit %s (def=%u)",
+            hasDefuser ? "bought" : "sold", definition);
+
+        // Buying a kit needs nothing beyond the normal apply. Selling one does not
+        // fix itself by re-applying: CS2 rebuilds the player model and leaves the
+        // gloves it drew on the new skeleton in place of ours. A one-frame swap
+        // makes the game raise m_bNeedToReApplyGloves by itself, and the reset
+        // check above answers that raise.
+        if (!hasDefuser)
+        {
+            g_kitRefreshAt = now + KIT_SOLD_REFRESH_DELAY_MS;
+            g_kitSoldPawn = pawn;
+        }
+    }
+
+    // The swap also carries the spawn follow-ups of a pawn that sold a kit.
+    if (followUp && g_kitSoldPawn == pawn)
+    {
+        followUp = false;
+        modelSwapFollowUp = true;
+    }
+
+    if (g_kitRefreshAt != 0 && now >= g_kitRefreshAt)
+    {
+        g_kitRefreshAt = 0;
+
+        if (customSelection)
+            modelSwapFollowUp = true;
+    }
+
+    if (modelSwapFollowUp)
+    {
+        Log("[glove-runtime] kit recovery: swapping the player model for one frame");
+        GloveModelRefresh::Request();
+    }
+
     if (teamChanged)
     {
         g_clearFrames = CLEAR_FRAMES;
@@ -502,8 +720,8 @@ void RunGloves(std::uintptr_t pawn)
             g_clearFrames = 0;
             return;
         }
-        g_lastWriteFrame = g_frame;
         --g_clearFrames;
+        g_lastWriteFrame = g_frame;
         g_lastDefinition = 0;
         g_lastPaintKit = -1;
         g_lastSeed = -1;
@@ -528,6 +746,61 @@ void RunGloves(std::uintptr_t pawn)
         }
     }
 
+    // A rebuilt model. The agent swap, the stage-6 refresh swap and CS2's own
+    // round start all put their own gloves back on the skeleton, and the item
+    // view still reads as ours - the definition, the item id, the attribute list
+    // and the reapply byte are all unchanged, so no reset check above notices and
+    // the arms stay default until the next respawn or team change. Two signals:
+    // the rebuild the agent / refresh paths report directly, and the model name
+    // the heartbeat compares.
+    if (customSelection && g_updateFrames <= 0)
+    {
+        const bool reported = g_rebuildPawn == pawn &&
+            now >= g_rebuildAtMs &&
+            now - g_rebuildAtMs <= MODEL_REBUILD_GRACE_MS;
+
+        if (reported)
+        {
+            g_rebuildPawn = 0;
+
+            if (now - g_lastRebuildLogMs >= 2000)
+            {
+                g_lastRebuildLogMs = now;
+                Log("[glove-runtime] model rebuilt; re-dressing gloves def=%u",
+                    definition);
+            }
+
+            g_updateFrames = APPLY_FRAMES;
+        }
+        else if (now - g_lastModelCheckMs >= MODEL_VERIFY_INTERVAL_MS)
+        {
+            g_lastModelCheckMs = now;
+
+            const std::string current = ReadModelName(pawn);
+
+            // An unreadable name is not a rebuild: the last one stands, and the
+            // next check reads it again.
+            if (!current.empty())
+            {
+                const bool changed = g_modelNamePawn == pawn &&
+                    !g_modelName.empty() && current != g_modelName;
+
+                const std::string previous = g_modelName;
+
+                g_modelNamePawn = pawn;
+                g_modelName = current;
+
+                if (changed)
+                {
+                    Log("[glove-runtime] model changed (%s -> %s); re-dressing gloves def=%u",
+                        previous.c_str(), current.c_str(), definition);
+
+                    g_updateFrames = APPLY_FRAMES;
+                }
+            }
+        }
+    }
+
 
     if (g_updateFrames <= 0)
         return;
@@ -545,8 +818,8 @@ void RunGloves(std::uintptr_t pawn)
         (g_appliedTeam != 0xFF && g_appliedTeam != team);
     g_appliedDefinition = definition;
     g_appliedTeam = team;
-    g_lastWriteFrame = g_frame;
     --g_updateFrames;
+    g_lastWriteFrame = g_frame;
     g_lastPawn = pawn;
     g_lastDefinition = definition;
     g_lastPaintKit = paintKit;
@@ -583,7 +856,54 @@ void ResetGloves()
     g_appliedDefinition = 0;
     g_appliedTeam = 0xFF;
     g_identityChanged = false;
-    g_lastHealth = 0xFF;
+
+    // g_lastHealth deliberately survives: it is the respawn edge, and a pawn
+    // reset (which is what calls this) happens on the very frames a death is
+    // being processed. Wiping it here erased the only signal that had held up -
+    // of 25 CT deaths that were followed by a pawn reset, none produced a
+    // "respawn detected", while all 41 that were not produced one.
+
+    g_kitRefreshAt = 0;
+    g_kitSoldPawn = 0;
+    g_haveDefuserState = false;
+    g_lastHasDefuser = false;
+    g_defuserProbePawn = 0;
+
+    g_flagIsOurs = false;
+    g_flagClearFrame = 0;
+    g_lastArmoryLogMatch = -1;
+    g_lastArmoryLogTeam = 0xFF;
+    g_lastArmoryLogDefinition = 0;
+    g_lastReportedKit = -1;
+    g_lastRebuildLogMs = 0;
+    g_rebuildFlagReported = false;
+    g_lastUnresolvedTeam = 0xFF;
+    g_modelNamePawn = 0;
+    g_modelName.clear();
+    g_lastModelCheckMs = 0;
+    g_rebuildPawn = 0;
+    g_rebuildAtMs = 0;
+
+    // A record for an address CS2 has since recycled would make the attribute
+    // manager refuse that address for the rest of the session.
+    GloveAttributeManager::Reset();
+}
+
+// The agent pass and the stage-6 model refresh both replace the pawn's model,
+// which carries the glove bodygroup off with it. Neither of them can know what
+// the glove routine believes it has already done, so they say so here.
+void NotifyGloveModelRebuild(std::uintptr_t pawn)
+{
+    if (!pawn)
+        return;
+
+    g_rebuildPawn = pawn;
+    g_rebuildAtMs = NowMs();
+
+    // The stored name is stale from here on: comparing against it would read the
+    // swap back as no change at all.
+    g_modelNamePawn = 0;
+    g_modelName.clear();
 }
 
 bool GloveAppliedThisTick()

@@ -54,6 +54,9 @@ namespace
     std::vector<Assignment> g_restoreAssignments;
     std::vector<bool> g_restoreCompleted;
     std::vector<int> g_restoreAttempts;
+    // How many of g_restoreCompleted the loading pill has already been told
+    // about, so every slot is counted exactly once.
+    int g_restoreAdvanced = 0;
     std::vector<Assignment> g_blockedBaseline;
     bool g_loaded = false;
     bool g_restorePending = false;
@@ -469,9 +472,17 @@ namespace
             g_restoreAssignments = saved->second;
             g_restoreCompleted.assign(g_restoreAssignments.size(), false);
             g_restoreAttempts.assign(g_restoreAssignments.size(), 0);
+            g_restoreAdvanced = 0;
             g_restorePending = true;
             g_restoreStarted = now;
             g_lastRestoreAttempt = 0;
+
+            // The pill's load includes these slots. The Agent and gloves the
+            // player picked are part of "the skins are in", so the capsule keeps
+            // filling while CS2's own Loadout is put back, and only ends when
+            // every slot has landed.
+            ArmoryInventory::LoadingExtend((int)g_restoreAssignments.size());
+
             Log("[native-equipment] restoring %zu assignments for profile %s",
                 g_restoreAssignments.size(), profileId.c_str());
         }
@@ -606,6 +617,16 @@ namespace
         for (bool completed : g_restoreCompleted)
             if (!completed) allCompleted = false;
 
+        // Every slot this tick finished is one more item of the same load.
+        const int completedTotal = (int)std::count(
+            g_restoreCompleted.begin(), g_restoreCompleted.end(), true);
+
+        if (completedTotal > g_restoreAdvanced)
+        {
+            ArmoryInventory::LoadingAdvance(completedTotal - g_restoreAdvanced);
+            g_restoreAdvanced = completedTotal;
+        }
+
         if (allCompleted)
         {
             g_restorePending = false;
@@ -613,6 +634,10 @@ namespace
             Log("[native-equipment] restore complete: equipped=%d skipped=%d",
                 equipped, skipped);
             ArmoryStatus::NoteRestore(equipped, skipped, failed, false);
+
+            // The load the pill draws is over: every item and every native slot
+            // is on the player now.
+            ArmoryInventory::LoadingFinish();
             return true;
         }
 
@@ -621,9 +646,21 @@ namespace
             g_restorePending = false;
             g_captureBlockedUntilChange = true;
             g_blockedBaseline = Capture(items);
+
+            // The slots it never managed are over too: CS2 keeps them, and the
+            // pill must not hang on them.
+            const int abandoned = (int)g_restoreCompleted.size() - g_restoreAdvanced;
+
+            if (abandoned > 0)
+            {
+                ArmoryInventory::LoadingAdvance(abandoned);
+                g_restoreAdvanced += abandoned;
+            }
+
             Log("[native-equipment] restore timed out: equipped=%d failed=%d; preserving saved map until a native selection changes",
                 equipped, failed);
             ArmoryStatus::NoteRestore(equipped, skipped, failed, true);
+            ArmoryInventory::LoadingFinish();
             return true;
         }
 

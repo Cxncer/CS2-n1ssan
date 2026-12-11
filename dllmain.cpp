@@ -252,9 +252,10 @@ static DWORD WINAPI InjectThread(LPVOID)
     g_bridgeDirectory = bridgeDirectory;
     RuntimeModeState::StartWatcher(bridgeDirectory);
 
-    // Per-subsystem kill switches and the automatic safe mode, decided before
-    // a single hook is installed: a session that follows a crash starts with
-    // everything that writes to CS2 turned off.
+    // Per-subsystem kill switches, read before a single hook is installed.
+    // Nothing is decided on this DLL's own judgement: only the file turns a
+    // subsystem off, so a crash in an earlier session cannot keep the skins of
+    // this one from loading.
     FeatureFlags::Load(bridgeDirectory);
     SelfTest::Initialize(StatusDirectoryPath());
 

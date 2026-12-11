@@ -310,6 +310,56 @@ void ResolveOffsets()
         }
     }
 
+    // The defuse kit is read through the pawn's item services pointer, and that
+    // pointer was only ever taken from the hardcoded constant. A wrong constant
+    // reads the same "no kit" every frame, which is indistinguishable from a pawn
+    // that never buys one - so the kit-bought and kit-sold edges stay dead and the
+    // gloves go back to vanilla after the round that sold the kit. Same rule as the
+    // spawn time above: the schema name decides, the constant is the fallback.
+    {
+        const char* servicesClasses[] = {
+            "C_BasePlayerPawn", "C_CSPlayerPawnBase", "C_CSPlayerPawn",
+            "CCSPlayerPawn",
+        };
+
+        uintptr_t resolvedServices = 0;
+        const char* resolvedClass = nullptr;
+
+        for (const char* className : servicesClasses)
+        {
+            uintptr_t schemaOffset = 0;
+
+            if (!ResolveEngineSchemaField(className, "m_pItemServices", schemaOffset) ||
+                schemaOffset == 0 || schemaOffset >= 0x4000)
+            {
+                continue;
+            }
+
+            resolvedServices = schemaOffset;
+            resolvedClass = className;
+            break;
+        }
+
+        if (resolvedServices)
+        {
+            const bool matchedFallback =
+                resolvedServices == g_off.PAWN_ItemServices;
+
+            g_off.PAWN_ItemServices = resolvedServices;
+
+            Log("[off] m_pItemServices resolved by name: 0x%llX (%s) vs hardcoded 0x%llX %s",
+                static_cast<unsigned long long>(resolvedServices),
+                resolvedClass,
+                static_cast<unsigned long long>(FB_PAWN_ItemServices),
+                matchedFallback ? "MATCH" : "MISMATCH - hardcoded offset was wrong");
+        }
+        else
+        {
+            Log("[off] m_pItemServices not resolved - keeping hardcoded 0x%llX (kit triggers may not fire)",
+                static_cast<unsigned long long>(g_off.PAWN_ItemServices));
+        }
+    }
+
     ArmoryStatus::NoteOffsets(
         static_cast<int>(sizeof(kSchemaFields) / sizeof(kSchemaFields[0])),
         g_appliedFields, g_unresolvedFields, g_coreTrusted,

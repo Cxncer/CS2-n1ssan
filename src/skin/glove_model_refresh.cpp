@@ -1,5 +1,6 @@
 #include "skin/glove_model_refresh.h"
 #include "skin/glove_schema.h"
+#include "skin/gloves.h"
 #include "hooks/frame_stage.h"
 
 #include <Windows.h>
@@ -1088,6 +1089,12 @@ namespace GloveModelRefresh
                 std::printf(
                     "[model-refresh] original model restored: %s\n",
                     g_restoreModel.c_str());
+
+                // The restore replaced the model, so the glove bodygroup on it is
+                // the game's own again. The glove routine's markers cannot see
+                // that, so it is told and re-dresses.
+                NotifyGloveModelRebuild(
+                    reinterpret_cast<std::uintptr_t>(pawn));
             }
 
             g_restoreModel.clear();
@@ -1140,5 +1147,9 @@ namespace GloveModelRefresh
 
         g_restoreModel = currentModel;
         g_swapStep = 1;
+
+        // Same for the swap out: whatever the glove routine set on the old model
+        // did not come with it.
+        NotifyGloveModelRebuild(reinterpret_cast<std::uintptr_t>(pawn));
     }
 }

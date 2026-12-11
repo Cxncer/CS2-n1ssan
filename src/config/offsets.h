@@ -71,6 +71,12 @@ static constexpr uintptr_t FB_PAWN_NeedReapplyGloves = 0x176D;
 static constexpr uintptr_t FB_PAWN_EconGlovesChanged = 0x1D20;
 static constexpr uintptr_t FB_PAWN_MyWearables = 0x1268;
 
+// ---- CCSPlayer_ItemServices ----
+// Resolved by name only. A defuse kit is the one equipment change CS2 answers by
+// rebuilding the player's own model and leaving the gloves it draws there on the
+// skeleton, so the buy/sell edge has to be observable to trigger a re-dress.
+static constexpr uintptr_t FB_ISVC_HasDefuser = 0;
+
 // ---- CCSPlayer_WeaponServices ----
 static constexpr uintptr_t FB_WS_ActiveWeapon = 0x60;
 // The handle vector this pass walks. Resolved by name first: a wrong member
@@ -128,6 +134,10 @@ struct Offsets
     uintptr_t PAWN_NeedReapplyGloves = 0;
     uintptr_t PAWN_EconGlovesChanged = 0;
     uintptr_t PAWN_MyWearables = 0;
+
+    // Offset of m_bHasDefuser inside the pawn's ItemServices object, or 0 when
+    // the schema cannot name it (the kit edge is then simply not watched).
+    uintptr_t ISVC_HasDefuser = 0;
 
     uintptr_t WS_ActiveWeapon = 0;
     uintptr_t WS_MyWeapons = 0;

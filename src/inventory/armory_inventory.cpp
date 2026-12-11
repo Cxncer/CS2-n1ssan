@@ -103,6 +103,40 @@ namespace
     std::vector<ArmoryItem> g_staged;
     std::vector<ArmoryItem> g_inventoryItems;
     std::atomic<bool> g_pending{ false };
+
+    // What the in-game loading pill reads. A pass publishes its staged total,
+    // counts the items it has worked through, and marks itself over however it
+    // leaves. The render thread reads these directly: no lock, no file.
+    std::atomic<bool> g_loadingActive{ false };
+    std::atomic<int>  g_loadingApplied{ 0 };
+    std::atomic<int>  g_loadingTotal{ 0 };
+
+    // Publishes one replacement pass: the total is the staged set, and the pass
+    // ends - all paths included - when the function that owns this does.
+    struct LoadingPass
+    {
+        explicit LoadingPass(int total)
+        {
+            g_loadingTotal.store(total, std::memory_order_release);
+            g_loadingApplied.store(0, std::memory_order_release);
+            g_loadingActive.store(true, std::memory_order_release);
+        }
+
+        ~LoadingPass()
+        {
+            g_loadingActive.store(false, std::memory_order_release);
+        }
+    };
+
+    // One staged item leaves the creation loop: count it, whichever branch the
+    // iteration took, so the pill's level cannot stall short of its total.
+    struct LoadingStep
+    {
+        ~LoadingStep()
+        {
+            g_loadingApplied.fetch_add(1, std::memory_order_release);
+        }
+    };
     // A replacement is retried after a failure instead of being dropped. A
     // projection that failed once (the item type cache was rebuilt while the map
     // loaded, say) used to stay unapplied until the Bridge rewrote the file: the
@@ -938,6 +972,42 @@ namespace ArmoryInventory
         return g_pending.load(std::memory_order_acquire);
     }
 
+    LoadingProgress Progress()
+    {
+        LoadingProgress progress;
+        progress.staged = g_pending.load(std::memory_order_acquire);
+        progress.active = g_loadingActive.load(std::memory_order_acquire);
+        progress.applied = g_loadingApplied.load(std::memory_order_acquire);
+        progress.total = g_loadingTotal.load(std::memory_order_acquire);
+        return progress;
+    }
+
+    // The native equipment restore runs on its own tick after the items have
+    // been committed, and it is the half of the load the player actually sees:
+    // the agent, gloves and weapon they picked. It joins the same run, so the
+    // pill does not finish while CS2 still holds the previous selection.
+    void LoadingExtend(int slots)
+    {
+        if (slots <= 0)
+            return;
+
+        g_loadingTotal.fetch_add(slots, std::memory_order_release);
+        g_loadingActive.store(true, std::memory_order_release);
+    }
+
+    void LoadingAdvance(int slots)
+    {
+        if (slots <= 0)
+            return;
+
+        g_loadingApplied.fetch_add(slots, std::memory_order_release);
+    }
+
+    void LoadingFinish()
+    {
+        g_loadingActive.store(false, std::memory_order_release);
+    }
+
     // True when a sticker or charm tool already carries the kit its projection
     // names. CS2 draws the tool's card from that attribute, so re-creating such
     // an item changes nothing - and re-creating every one of them was ~60 item
@@ -1284,8 +1354,14 @@ namespace ArmoryInventory
                 appliedCharmKits.push_back(staged.attachments.charm.kit);
         }
 
+        // From here the overlay's loading pill has a real total to fill
+        // against, one item at a time.
+        const LoadingPass loadingPass((int)creationOrder.size());
+
         for (size_t orderIndex : creationOrder)
         {
+            const LoadingStep loadingStep;
+
             const ArmoryItem& item = g_staged[orderIndex];
 
             // 1355 is the charm item; its own kit is what a weapon's "keychain

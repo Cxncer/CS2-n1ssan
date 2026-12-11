@@ -5,7 +5,7 @@
 // The Armory's capsules, drawn with GDI+ into a small BGRA pixmap: a stadium
 // filled with a purple gradient, a soft halo, a glassy highlight and white text.
 // The frame-rate pill and the loading pill are the same artwork with different
-// contents; only the loading pill keeps the travelling light on its rim. Kept
+// contents; the loading pill's body also fills with the liquid progress bar. Kept
 // apart from the swap chain code so the look can be rendered and checked on its
 // own.
 #include <cstdint>
@@ -26,16 +26,16 @@ namespace PillArt
 
     // Lays the pill out for one frame rate. `scale` follows the render target
     // height (1.0 at 1080p) so the capsule keeps native proportions.
-    // `frameMs` is the smoothed frame time shown in the dim right-hand slot, and
-    // `phase` is 0..1 around the light's trip around the rim - the caller
-    // recomposes a few times a second for it, so this stays one bitmap and one
-    // draw. `spike` tints the number amber for a moment after a frame ran long.
+    // `frameMs` is the smoothed frame time shown in the dim right-hand slot.
+    // `spike` tints the number amber for a moment after a frame ran long.
     bool Compose(int fps, float frameMs, float scale, Pill& out,
-                 bool spike = false, float phase = 0.0f);
+                 bool spike = false);
 
     // The same capsule with one centred word and nothing else, for the loading
-    // state over the main menu.
-    bool ComposeLoading(float scale, Pill& out, float phase = 0.0f);
+    // state over the main menu. `fill` is how much of the body the liquid has
+    // risen, 0..1 of the capsule's height: the caller passes the load's own
+    // progress, so the bitmap is rebuilt only when that level changes.
+    bool ComposeLoading(float scale, Pill& out, float fill = 0.0f);
 
     // The bottom-right build stamp: plain white text with a soft dark shadow so
     // it stays readable over a bright wall. The scale factor is the same one the

@@ -221,9 +221,19 @@ namespace
 
     void* GetSchemaSystem()
     {
-        return GetRegisteredInterface(
-            "schemasystem.dll",
-            "SchemaSystem_00");
+        // CreateInterface hands back the process-wide singleton, and the
+        // pointer does not change for the life of the process. Resolving it
+        // once keeps a thirty-four-field batch from calling the factory
+        // thirty-four times; a first-call failure is not cached, so a late
+        // module load is still picked up.
+        static void* system = nullptr;
+
+        if (!system)
+            system = GetRegisteredInterface(
+                "schemasystem.dll",
+                "SchemaSystem_00");
+
+        return system;
     }
 }
 
@@ -313,6 +323,10 @@ bool ResolveGloveSchemaOffsets()
         const char* className;
         const char* fieldName;
         uintptr_t* destination;
+
+        // A missing optional field drops one trigger and nothing else; the glove
+        // path still reports READY when only those fail.
+        bool optional = false;
     };
 
     const Field fields[] =
@@ -350,6 +364,12 @@ bool ResolveGloveSchemaOffsets()
 
         { "CAttributeList", "m_Attributes",
             &g_off.AttributeList_Attributes },
+
+        // Selling a defuse kit makes CS2 rebuild the player model and leaves the
+        // gloves it draws there on the skeleton, so the kit edge is watched to
+        // trigger the re-dress. Optional: a failure here only drops that trigger.
+        { "CCSPlayer_ItemServices", "m_bHasDefuser",
+            &g_off.ISVC_HasDefuser, true },
     };
 
     bool allResolved = true;
@@ -363,6 +383,14 @@ bool ResolveGloveSchemaOffsets()
             field.fieldName,
             offset))
         {
+            if (field.optional)
+            {
+                Log("[schema-gloves] optional %s->%s unavailable",
+                    field.className,
+                    field.fieldName);
+                continue;
+            }
+
             Log("[schema-gloves] FAILED %s->%s",
                 field.className,
                 field.fieldName);

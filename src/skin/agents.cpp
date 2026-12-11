@@ -11,6 +11,7 @@
 #include "inventory/runtime_mode.h"
 #include "memory/access.h"
 #include "skin/apply.h"
+#include "skin/gloves.h"
 #include "skin/glove_model_refresh.h"
 
 #include <string>
@@ -165,6 +166,12 @@ void Agents::Run(std::uintptr_t pawn)
     g_lastSpawnTime = spawnTime;
     g_lastDefinition = target.defIndex;
     g_lastModel = target.modelPath;
+
+    // The swap replaced the pawn's model, and with it the glove bodygroup the
+    // glove routine set. Its own markers still say the gloves are on, so it has
+    // to be told: without this the arms stay default until the next respawn or
+    // team change - the "CT gloves are gone from round three on" report.
+    NotifyGloveModelRebuild(pawn);
 
     LogAgent(AgentLogState::Applied, team, target.defIndex, model);
 }

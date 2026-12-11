@@ -610,7 +610,7 @@ namespace
 
             // phase < 0: the static shell, without the travelling light.
             if (!PillArt::Compose(g_fps, (float)g_frameAvgMs, scale, r.pill.pixels,
-                    spike, -1.0f))
+                    spike))
                 return;
 
             const ULONGLONG composeMs = NowMs() - composeStartMs;
@@ -644,19 +644,23 @@ namespace
 
     // ---- armory loading pill ----------------------------------------------
     //
-    // Choosing Armory in the app puts one capsule in the middle of CS2's main
-    // menu, dimmed like one of the game's own dialogs, for five seconds. Then it
-    // is gone for the rest of the session. No file, no acknowledgement, no
-    // handshake: the selection itself is the whole trigger.
-    //
-    // The first Armory selection arms it. That can arrive as a new runtime mode
-    // (the app's Apply) or already be on disk when the DLL was injected, so both
-    // are checked; a Loadout session never shows it.
+    // One capsule in the middle of CS2's main menu, dimmed like one of the game's
+    // own dialogs, while the Armory's inventory is being applied. The liquid
+    // inside it is that work itself: items applied of the set the projection
+    // staged, as ArmoryInventory reports them. Nothing here is timed - the
+    // capsule is up while a projection waits or a pass runs, and gone the moment
+    // the replacement ends - so it can never read full while items are still
+    // being written.
 
-    constexpr ULONGLONG LOADING_VISIBLE_MS = 5000;
-    constexpr ULONGLONG LOADING_ANIM_PERIOD_MS = 2600;
-    constexpr ULONGLONG LOADING_ANIM_INTERVAL_MS = 80;
     constexpr ULONGLONG LOADING_POLL_MS = 1000;
+
+    // The liquid's height, in steps of the capsule. One bitmap rebuild per step
+    // and none at all while the level holds still.
+    constexpr int LOADING_FILL_LEVELS = 100;
+
+    // The native equipment restore starts on its own one-second tick after the
+    // items commit, so a pass that has just gone quiet is not over yet.
+    constexpr ULONGLONG LOADING_IDLE_MS = 2500;
 
     // How far the main menu is dimmed behind the pill: strong enough to read as
     // a modal, light enough that the menu is still visible behind it.
@@ -664,8 +668,10 @@ namespace
 
     std::atomic<bool> g_loadingArmed{ false };
     std::atomic<bool> g_loadingDone{ false };
-    std::atomic<ULONGLONG> g_loadingStartMs{ 0 };
-    ULONGLONG g_loadingComposedMs = 0;
+    ULONGLONG g_loadingIdleSinceMs = 0;
+    // The highest level this pill has shown: the equipment slots join the total
+    // after the items, and a bar that stepped backwards would read as a fault.
+    int g_loadingShownLevel = 0;
 
     // "mode":"armory" in the Bridge's runtime-mode.json, read the same way the
     // mode watcher reads it.
@@ -702,43 +708,63 @@ namespace
         return text.compare(quote + 1, end - quote - 1, "armory") == 0;
     }
 
-    // The capsule's whole lifetime: armed once by an Armory selection, up for
-    // five seconds, then never again in this session.
+    // The capsule's whole lifetime: it is up while the inventory has work and
+    // gone when that work is over, once per session. No timer is involved.
     bool LoadingOverlayWanted()
     {
         if (g_loadingDone.load())
             return false;
 
-        const ULONGLONG now = NowMs();
+        const ArmoryInventory::LoadingProgress progress = ArmoryInventory::Progress();
 
         if (g_loadingArmed.load())
         {
-            if (now - g_loadingStartMs.load() < LOADING_VISIBLE_MS)
+            // A retry after a failure leaves the projection staged, which is
+            // still work: the pill stays up until the replacement really ends.
+            if (progress.staged || progress.active)
+            {
+                g_loadingIdleSinceMs = 0;
+                return true;
+            }
+
+            const ULONGLONG now = NowMs();
+
+            if (g_loadingIdleSinceMs == 0)
+                g_loadingIdleSinceMs = now;
+
+            // Quiet, not finished: the equipment restore that puts the Agent and
+            // the gloves back is one tick away, and it counts.
+            if (now - g_loadingIdleSinceMs < LOADING_IDLE_MS)
                 return true;
 
             g_loadingDone.store(true);
-            Log("[armory-overlay] loading pill finished after %llu ms; main menu clear",
-                static_cast<unsigned long long>(LOADING_VISIBLE_MS));
+            Log("[armory-overlay] inventory load finished: %d of %d item(s); main menu clear",
+                progress.applied, progress.total);
             return false;
         }
+
+        if (!progress.staged && !progress.active)
+            return false;
 
         // One check a second is enough: nothing here is time critical, and the
         // render thread must not open a file every frame.
         static ULONGLONG lastPollMs = 0;
+        const ULONGLONG now = NowMs();
         if (lastPollMs != 0 && now - lastPollMs < LOADING_POLL_MS)
             return false;
         lastPollMs = now;
 
+        // Only the Armory adopts a projection; a Loadout session can leave one
+        // staged, and that must not pin a capsule on the menu.
         if (RuntimeModeState::Requested() != RuntimeMode::Armory &&
             RuntimeModeState::Current() != RuntimeMode::Armory &&
             !FileSaysArmory())
             return false;
 
-        g_loadingStartMs.store(now);
         g_loadingArmed.store(true);
 
-        Log("[armory-overlay] Armory selected; loading pill up for %llu ms",
-            static_cast<unsigned long long>(LOADING_VISIBLE_MS));
+        Log("[armory-overlay] inventory load started: %d item(s) to apply",
+            progress.total);
         return true;
     }
 
@@ -767,25 +793,36 @@ namespace
         DrawOverlayQuad(r, r.dim.view, 0.0f, 0.0f,
             (float)r.targetWidth, (float)r.targetHeight);
 
-        const ULONGLONG now = NowMs();
-        const int key = (int)(scale * 100.0f);
+        // The liquid's level is the work's own progress, nothing decorative:
+        // items applied of the set the projection staged.
+        const ArmoryInventory::LoadingProgress progress = ArmoryInventory::Progress();
 
-        const bool stale =
-            !r.loading.view || r.loading.key != key ||
-            now - g_loadingComposedMs >= LOADING_ANIM_INTERVAL_MS;
+        float fill = 0.0f;
+        if (progress.total > 0)
+            fill = (float)progress.applied / (float)progress.total;
+        if (fill > 1.0f)
+            fill = 1.0f;
 
-        if (stale)
+        int level = (int)(fill * (float)LOADING_FILL_LEVELS);
+
+        if (level < g_loadingShownLevel)
+            level = g_loadingShownLevel;
+        else
+            g_loadingShownLevel = level;
+
+        const int key = (int)(scale * 100.0f) * (LOADING_FILL_LEVELS + 1) + level;
+
+        // One rebuild per level: the old outline animated at twelve steps a
+        // second, which is what made the wait feel like stutter.
+        if (!r.loading.view || r.loading.key != key)
         {
-            const float phase = (float)((double)(now % LOADING_ANIM_PERIOD_MS) /
-                (double)LOADING_ANIM_PERIOD_MS);
+            const float liquidFill = (float)level / (float)LOADING_FILL_LEVELS;
 
-            if (!PillArt::ComposeLoading(scale, r.loading.pixels, phase))
+            if (!PillArt::ComposeLoading(scale, r.loading.pixels, liquidFill))
                 return;
 
             if (!UploadArt(r, r.loading, key, true))
                 return;
-
-            g_loadingComposedMs = now;
         }
 
         const float pillWidth = (float)r.loading.pixels.width;

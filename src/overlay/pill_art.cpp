@@ -4,13 +4,13 @@
 // filled with a saturated gradient, a soft halo around it, a glassy highlight and
 // white text. The frame-rate pill puts the n1ssan mark, the frame rate and the
 // frame time on that shape in purple; the loading pill puts one centred word on it
-// and keeps the travelling light. Same artwork, so the game and the web UI read as
-// one object.
+// and fills with the liquid progress bar. Same artwork, so the game and the web UI
+// read as one object.
 //
-// The counter's pill is static: no band runs around its outline, and its bitmap is
-// rebuilt only when the number or the frame time changes. A moving outline in the
-// corner of the eye for a whole session is noise, and every recompose is a redraw
-// on the render thread.
+// Neither pill animates its outline: no band runs around it, and a bitmap is
+// rebuilt only when what it shows changes. A moving outline in the corner of the
+// eye for a whole session is noise, every recompose is a redraw on the render
+// thread, and one stepped at a bitmap's pace reads as stutter rather than light.
 
 #include "overlay/pill_art.h"
 
@@ -31,8 +31,6 @@
 namespace
 {
     using namespace Gdiplus;
-
-    constexpr float PI = 3.14159265358979f;
 
     ULONG_PTR g_gdiplusToken = 0;
     Bitmap* g_mark = nullptr;
@@ -92,101 +90,20 @@ namespace
         path.CloseFigure();
     }
 
-    // One point on the capsule's outline, `t` in 0..1 clockwise from the top-left
-    // corner, with the outline's direction there (degrees) so the light can lie
-    // along the edge.
-    void PerimeterPoint(const RectF& box, float t, PointF& point, float& tangentDeg)
-    {
-        const float radius = box.Height / 2.0f;
-        float straight = box.Width - box.Height;
-        if (straight < 0.0f)
-            straight = 0.0f;
-
-        const float cap = PI * radius;
-        const float total = 2.0f * straight + 2.0f * cap;
-
-        point = PointF(box.X + box.Width / 2.0f, box.Y);
-        tangentDeg = 0.0f;
-
-        if (total <= 0.0f)
-            return;
-
-        float remaining = (t - std::floor(t)) * total;
-
-        if (remaining < straight)
-        {
-            point = PointF(box.X + radius + remaining, box.Y);
-            return;
-        }
-        remaining -= straight;
-
-        if (remaining < cap)
-        {
-            const float angle = -PI / 2.0f + (remaining / cap) * PI;
-            point = PointF(box.X + box.Width - radius + radius * std::cos(angle),
-                box.Y + radius + radius * std::sin(angle));
-            tangentDeg = angle * 180.0f / PI + 90.0f;
-            return;
-        }
-        remaining -= cap;
-
-        if (remaining < straight)
-        {
-            point = PointF(box.X + box.Width - radius - remaining, box.Y + box.Height);
-            tangentDeg = 180.0f;
-            return;
-        }
-        remaining -= straight;
-
-        const float angle = PI / 2.0f + (std::fmin(std::fmax(remaining / cap, 0.0f), 1.0f)) * PI;
-        point = PointF(box.X + radius + radius * std::cos(angle),
-            box.Y + radius + radius * std::sin(angle));
-        tangentDeg = angle * 180.0f / PI + 90.0f;
-    }
-
-    // One soft ellipse of light centred on `centre`, lying along `tangentDeg`.
-    // `core` is the hot middle, `edge` the tail colour that fades to nothing at
-    // the boundary: the focus scales squeeze the hot part so it reads as a band
-    // and not a dot.
-    void FillLight(Graphics& g, const PointF& centre, float tangentDeg,
-        float length, float thickness, const Color& core, const Color& edge)
-    {
-        if (length <= 0.0f || thickness <= 0.0f)
-            return;
-
-        GraphicsPath blob;
-        blob.AddEllipse(centre.X - length / 2.0f, centre.Y - thickness / 2.0f,
-            length, thickness);
-
-        Matrix rotation;
-        rotation.RotateAt(tangentDeg, centre);
-        blob.Transform(&rotation);
-
-        PathGradientBrush brush(&blob);
-        brush.SetCenterPoint(centre);
-        brush.SetCenterColor(core);
-        brush.SetFocusScales(0.45f, 0.16f);
-
-        Color surround[1] = { edge };
-        INT count = 1;
-        brush.SetSurroundColors(surround, &count);
-
-        g.FillPath(&brush, &blob);
-    }
-
-    // The capsule itself: a purple gradient body, a soft purple glow around it,
-    // a white sheen on the top half and a hairline rim.
+    // The capsule itself: a soft purple glow around it, its body, a white sheen
+    // on the top half and a hairline rim.
     //
-    // It used to be a near-black body with a band of light travelling its rim,
-    // recomposed five times a second. The frame-rate counter must not do that:
-    // the pill sits in the corner for a whole session, and a moving outline in
-    // the corner of the eye is noise. `phase` below 0 selects the static look -
-    // one image, rebuilt only when the number changes - while the loading
-    // capsule, which is on screen for five seconds, still passes a phase and
-    // keeps its light.
-    void PaintShell(Graphics& g, const RectF& frame, float scale, float phase)
+    // `liquidFill` below zero paints the frame-rate pill's solid purple body.
+    // 0..1 paints the loading pill: the empty track with a gradient risen to
+    // that height, the same liquid fill the desktop app shows while it works.
+    //
+    // The rim no longer carries a light running around it. That band cost a
+    // full bitmap rebuild five times a second on the render thread, and stepped
+    // at that rate it read as stutter instead of motion; the loading progress
+    // is the liquid now, and the bitmap is rebuilt only when the level changes.
+    void PaintShell(Graphics& g, const RectF& frame, float scale, float liquidFill)
     {
-        const bool animated = phase >= 0.0f;
+        const bool liquid = liquidFill >= 0.0f;
 
         GraphicsPath shell;
         AddCapsule(shell, frame);
@@ -211,13 +128,57 @@ namespace
             g.FillPath(&glow, &glowPath);
         }
 
-        // Body: violet at the top, deep purple at the bottom. Translucent, so the
-        // game still reads through the capsule.
-        LinearGradientBrush body(frame,
-            Color(240, 167, 139, 250),
-            Color(242, 109, 40, 217),
-            LinearGradientModeVertical);
-        g.FillPath(&body, &shell);
+        if (!liquid)
+        {
+            // Body of the counter pill: violet at the top, deep purple at the
+            // bottom. Translucent, so the game still reads through it.
+            LinearGradientBrush body(frame,
+                Color(240, 167, 139, 250),
+                Color(242, 109, 40, 217),
+                LinearGradientModeVertical);
+            g.FillPath(&body, &shell);
+        }
+        else
+        {
+            // The empty track: the same capsule, drained. Dark enough that the
+            // white label stays readable over a bright main menu.
+            LinearGradientBrush track(frame,
+                Color(198, 34, 24, 62),
+                Color(212, 18, 12, 38),
+                LinearGradientModeVertical);
+            g.FillPath(&track, &shell);
+
+            // The liquid: Apex's fill, green at its surface and deep purple at
+            // its foot, the gradient stretching with the level so it reads as
+            // one body of fluid rather than a coloured bar.
+            float level = liquidFill < 0.0f ? 0.0f : liquidFill;
+            if (level > 1.0f)
+                level = 1.0f;
+
+            const float risen = frame.Height * level;
+
+            if (risen >= 1.0f)
+            {
+                const RectF fluid(frame.X, frame.Y + frame.Height - risen,
+                    frame.Width, risen);
+
+                g.SetClip(&shell);
+
+                LinearGradientBrush fill(fluid,
+                    Color(242, 20, 228, 100),
+                    Color(236, 44, 14, 114),
+                    LinearGradientModeForwardDiagonal);
+                g.FillRectangle(&fill, fluid);
+
+                // The surface: one light hairline where the fluid ends, the
+                // inset highlight the desktop fill carries at its top edge.
+                Pen surface(Color(120, 255, 255, 255), 1.0f);
+                g.DrawLine(&surface, fluid.X, fluid.Y,
+                    fluid.X + fluid.Width, fluid.Y);
+
+                g.ResetClip();
+            }
+        }
 
         // A wide, soft highlight on the left third: the reference capsule is lit
         // from one end rather than evenly, which is what makes it read as glass
@@ -262,67 +223,6 @@ namespace
         Pen rim(Color(190, 216, 190, 255), 1.0f);
         g.DrawPath(&rim, &shell);
 
-        if (!animated)
-            return;
-
-        const float radius = frame.Height / 2.0f;
-        float straight = frame.Width - frame.Height;
-        if (straight < 0.0f)
-            straight = 0.0f;
-
-        PointF light;
-        float tangent = 0.0f;
-        PerimeterPoint(frame, phase, light, tangent);
-
-        // Long enough to read as a band and not a dot, short enough that it still
-        // travels: two thirds of the flat edge plus a cap's worth of curve.
-        const float bandLength = straight * 0.55f + radius * 1.5f;
-        const float bandThickness = 0.5f * frame.Height;
-
-        // A small halo around the light only: enough to lift it off the body,
-        // small enough that the capsule stays readable everywhere else. Clipped
-        // to a slightly larger capsule so the glow follows the shape instead of
-        // being cut square by the bitmap's edge.
-        {
-            const float spread = 6.0f * scale < 3.0f ? 3.0f : 6.0f * scale;
-
-            RectF haloFrame(frame.X - spread, frame.Y - spread,
-                frame.Width + spread * 2.0f, frame.Height + spread * 2.0f);
-
-            GraphicsPath haloPath;
-            AddCapsule(haloPath, haloFrame);
-
-            g.SetClip(&haloPath);
-
-            FillLight(g, light, tangent, bandLength * 0.9f, bandThickness * 1.05f,
-                Color(56, 214, 168, 255), Color(0, 158, 104, 255));
-
-            g.ResetClip();
-        }
-
-        // The light itself, clipped to the rim band: everything inside the band
-        // is the capsule's edge, so the gradient lands exactly on the outline.
-        {
-            const float inset = 1.8f * scale < 1.0f ? 1.0f : 1.8f * scale;
-
-            RectF innerFrame(frame.X + inset, frame.Y + inset,
-                frame.Width - inset * 2.0f, frame.Height - inset * 2.0f);
-
-            GraphicsPath inner;
-            AddCapsule(inner, innerFrame);
-
-            // ExcludeClip takes a region, not a path: the inner capsule becomes
-            // the hole, so what is left is the rim band.
-            Region innerRegion(&inner);
-
-            g.SetClip(&shell);
-            g.ExcludeClip(&innerRegion);
-
-            FillLight(g, light, tangent, bandLength, bandThickness * 0.62f,
-                Color(255, 248, 236, 255), Color(0, 196, 150, 255));
-
-            g.ResetClip();
-        }
     }
 
     bool ComposeCanvas(Bitmap& canvas, Graphics& g)
@@ -402,7 +302,7 @@ namespace PillArt
         return true;
     }
 
-    bool Compose(int fps, float frameMs, float scale, Pill& out, bool spike, float phase)
+    bool Compose(int fps, float frameMs, float scale, Pill& out, bool spike)
     {
         if (!g_gdiplusToken)
             return false;
@@ -467,7 +367,8 @@ namespace PillArt
             const RectF frame((float)margin, (float)margin,
                 (float)contentPx, (float)heightPx);
 
-            PaintShell(g, frame, scale, phase);
+            // Below zero: the solid counter body, with no liquid in it.
+            PaintShell(g, frame, scale, -1.0f);
 
             if (g_mark)
             {
@@ -504,7 +405,7 @@ namespace PillArt
         return ReadBack(canvas, out);
     }
 
-    bool ComposeLoading(float scale, Pill& out, float phase)
+    bool ComposeLoading(float scale, Pill& out, float fill)
     {
         if (!g_gdiplusToken)
             return false;
@@ -547,7 +448,7 @@ namespace PillArt
             const RectF frame((float)margin, (float)margin,
                 (float)contentPx, (float)heightPx);
 
-            PaintShell(g, frame, scale, phase);
+            PaintShell(g, frame, scale, fill);
 
             StringFormat format;
             format.SetAlignment(StringAlignmentCenter);

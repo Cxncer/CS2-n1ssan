@@ -221,6 +221,22 @@ static std::atomic_bool g_onlineInMatch{ false };
 static constexpr uint64_t ARMORY_SETTLE_AFTER_INJECTION_MS = 20000;
 static uint64_t g_firstFrameMs = 0;
 
+// Home-screen stability for the Armory's first adoption.
+//
+// A cold boot renders frames long before the Game Coordinator has finished
+// connecting and fetching the inventory: the 2026-12-10 22:08 session died in
+// networksystem.dll (null read at +0x368) one second after the first
+// replacement ran at the 20-second settle mark above. The commit therefore
+// also waits until the observable menu state - sign-on, connection, background
+// scene, match state and the pawn - has been quiet for this long. The max
+// wait is the fallback for a build whose signals never read as settling: the
+// load eventually runs instead of never running.
+static constexpr uint64_t ARMORY_MENU_QUIET_MS = 10000;
+static constexpr uint64_t ARMORY_BOOT_MAX_WAIT_MS = 120000;
+// Game thread only: when the menu state last changed, and the key it changed from.
+static uint64_t g_lastBootActivityMs = 0;
+static int64_t  g_lastBootKey = -1;
+
 // ---- matchdetect state (verbatim) ----
 typedef void(__fastcall* Fsn_t)(void* client, int stage);
 static Fsn_t    g_origFsn = nullptr;
@@ -871,6 +887,13 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
             InvalidateWeaponModelCache();
             g_lastModelCachePawn = pawn;
             g_lastApplyMs = 0;
+
+            // A new pawn is a new round: the glove routine's view of the world
+            // (last pawn, last team, last health, the reapply byte's owner) is
+            // about an entity that is gone, and the attribute manager may still
+            // hold a record for the address this pawn now occupies.
+            ResetGloves();
+
             // A new pawn is a new round as well: the sweep waits for the game to
             // finish building what it is building.
             g_spawnReapplyAtMs = now + SPAWN_REAPPLY_DELAY_MS;
@@ -891,6 +914,9 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
     {
         InvalidateWeaponModelCache();
         g_lastModelCachePawn = 0;
+
+        // Out of the match: nothing carried over to the next one.
+        ResetGloves();
 
         Log("[apply-cache] left active match pawn");
     }
@@ -915,6 +941,26 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
         g_matchState = MatchState::IDLE;
         StatTrakCounter::Reset();
         Log("[match] LOST pawn=0x%p hp=%d", (void*)pawn, hp);
+    }
+
+    // ---- home-screen stability ----
+    // Any change of the observable menu state is "the client is still doing
+    // something": booting, connecting, joining or leaving a match. The Armory's
+    // first replacement waits for these to go quiet (ARMORY_MENU_QUIET_MS).
+    // Same thread as the gate below, so plain statics are safe here.
+    {
+        int64_t key = (int64_t)network.signOn;
+        key = key * 31 + (network.available ? 1 : 0);
+        key = key * 31 + (network.backgroundMap ? 1 : 0);
+        key = key * 31 + (connectedKnown ? connectedState : -999);
+        key = key * 31 + (pawn > 0x10000 ? 1 : 0);
+        key = key * 31 + (pawnAliveKnown ? (int)pawnIsAlive : -1);
+        key = key * 31 + (g_matchState == MatchState::IN_MATCH ? 1 : 0);
+        if (key != g_lastBootKey)
+        {
+            g_lastBootKey = key;
+            g_lastBootActivityMs = now;
+        }
     }
 
     // Auto accept is finished here: the green-button watch only raises a flag
@@ -1016,25 +1062,46 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
     // while the client is in the middle of its own net-update work: the
     // 2026-11-28 20:17 session created 190 items in that window and CS2's
     // networking code faulted a few seconds later.
+    // `settled` proves the client has been up; the quiet window proves it has
+    // stopped doing things. Both must hold before the first replacement may
+    // touch the inventory - the max wait releases a build that never goes quiet.
     const bool settled =
         g_firstFrameMs != 0 &&
         now - g_firstFrameMs >= ARMORY_SETTLE_AFTER_INJECTION_MS;
+    const bool bootQuiet =
+        g_lastBootActivityMs != 0 &&
+        now - g_lastBootActivityMs >= ARMORY_MENU_QUIET_MS;
+    const bool bootMaxWait =
+        g_firstFrameMs != 0 &&
+        now - g_firstFrameMs >= ARMORY_BOOT_MAX_WAIT_MS;
 
     g_armoryWorkAllowed.store(
         !inMatch && !deadButStillInMatch && !deathSettling && settled &&
+            (bootQuiet || bootMaxWait) &&
             runtimeMode == RuntimeMode::Armory &&
             FeatureFlags::Enabled(FeatureFlags::Module::Inventory),
         std::memory_order_relaxed);
 
-    if (settled)
+    if (settled && bootQuiet && !bootMaxWait)
     {
         static bool loggedSettled = false;
 
         if (!loggedSettled)
         {
             loggedSettled = true;
-            Log("[armory-inventory] client settled %llu ms after injection: the inventory pass may run",
-                static_cast<unsigned long long>(now - g_firstFrameMs));
+            Log("[armory-inventory] home screen quiet for %llu ms after the menu state last changed: the inventory pass may run",
+                static_cast<unsigned long long>(now - g_lastBootActivityMs));
+        }
+    }
+    else if (settled && bootMaxWait)
+    {
+        static bool loggedBootFallback = false;
+
+        if (!loggedBootFallback)
+        {
+            loggedBootFallback = true;
+            Log("[armory-inventory] menu state did not go quiet within %llu ms; releasing the inventory pass anyway",
+                static_cast<unsigned long long>(ARMORY_BOOT_MAX_WAIT_MS));
         }
     }
 

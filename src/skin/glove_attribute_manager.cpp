@@ -41,7 +41,34 @@ namespace GloveAttributeManager
             return false;
 
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (vector->size != 0 || vector->data != 0 || g_owned.contains(item))
+
+        // A record left behind by a view CS2 has since replaced is stale, and
+        // acting on it was the "CT gloves stay default for the rest of the
+        // round" lockout: Remove() gave up on the pointer mismatch without
+        // dropping the record, and Create() then refused forever for an address
+        // that no longer holds our attributes.
+        const auto recorded = g_owned.find(item);
+
+        if (recorded != g_owned.end())
+        {
+            const bool live =
+                reinterpret_cast<EconItemAttribute_t*>(vector->data) ==
+                    recorded->second &&
+                vector->size > 0;
+
+            g_owned.erase(recorded);
+
+            if (live)
+            {
+                // Genuinely ours and in use: let the caller decide.
+                return false;
+            }
+        }
+
+        // A list CS2 populated itself stands in the way. Clearing it here rather
+        // than refusing is what keeps a rebuilt view from blocking the apply: the
+        // header is validated and freed the same way the weapon path does it.
+        if ((vector->size != 0 || vector->data != 0) && !EconAttr_Remove(item))
             return false;
 
         constexpr std::size_t capacity = ATTRIBUTE_COUNT + EXTRA_CAPACITY;
@@ -77,28 +104,58 @@ namespace GloveAttributeManager
         return true;
     }
 
-    void Remove(std::uintptr_t item)
+    // Detaches one recorded buffer from its view and frees it. The record must
+    // already be out of the map.
+    //
+    // A view that no longer points at the buffer had it orphaned by a rebuild:
+    // the buffer is still ours, and freeing it cannot reach the game. A view that
+    // does point at it has it detached first, so the game is never left holding a
+    // pointer to memory freed under it.
+    void Release(std::uintptr_t item, EconItemAttribute_t* owned)
     {
-        if (!item || !pMemFree)
+        if (!owned)
             return;
 
         AttributeVector_t* vector = GetAttributeVector(item);
-        if (!vector)
+
+        if (vector &&
+            vector->data == reinterpret_cast<std::uintptr_t>(owned))
+        {
+            vector->size = 0;
+            vector->pad = 0;
+            vector->data = 0;
+            vector->allocationCount = 0;
+            vector->growSizeAndFlags = 0;
+        }
+
+        if (pMemFree)
+            MemFree(owned);
+    }
+
+    void Remove(std::uintptr_t item)
+    {
+        if (!item)
             return;
 
         std::lock_guard<std::mutex> lock(g_mutex);
+
         const auto it = g_owned.find(item);
-        if (it == g_owned.end() ||
-            vector->data != reinterpret_cast<std::uintptr_t>(it->second))
+        if (it == g_owned.end())
             return;
 
         EconItemAttribute_t* owned = it->second;
-        vector->size = 0;
-        vector->pad = 0;
-        vector->data = 0;
-        vector->allocationCount = 0;
-        vector->growSizeAndFlags = 0;
         g_owned.erase(it);
-        MemFree(owned);
+
+        Release(item, owned);
+    }
+
+    void Reset()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+
+        for (const auto& entry : g_owned)
+            Release(entry.first, entry.second);
+
+        g_owned.clear();
     }
 }
