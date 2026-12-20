@@ -66,6 +66,9 @@ namespace
     constexpr int SEND_RELIABLE = 8;        // k_nSteamNetworkingSend_Reliable
     constexpr int SEND_RESTART = 32;        // ..._AutoRestartBrokenSession
     constexpr int RESULT_OK = 1;            // k_EResultOK
+    constexpr int CONFIG_ICE_ENABLE = 104;  // k_ESteamNetworkingConfig_P2P_Transport_ICE_Enable
+    constexpr int ICE_DISABLE = 0;          // no ICE work: no IP address is shared
+    constexpr int ICE_DEFAULT = -1;
     // Our own channel: a Lootline client on its 7417 channel never sees us.
     constexpr int CHANNEL = 7418;
 
@@ -85,6 +88,7 @@ namespace
     using InfoFn = int(__cdecl*)(void* self, const Identity* who, void* info,
                                  void* quickStatus);
     using SteamIdFn = std::uint64_t(__cdecl*)(void* user);
+    using SetIntFn = bool(__cdecl*)(void* utils, int config, std::int32_t value);
     using ReleaseFn = void(__cdecl*)(void* message);
 
     struct Steam
@@ -93,13 +97,16 @@ namespace
         bool ok = false;
         std::uint64_t lastTryMs = 0;
         void* messages = nullptr;       // CS2's own copy when it has one
+        void* utils = nullptr;
         void* otherMessages = nullptr;  // the Steam client's copy, read too
+        void* otherUtils = nullptr;
         bool inProcess = false;
         SendFn send = nullptr;
         ReceiveFn receive = nullptr;
         CloseFn close = nullptr;
         AcceptFn accept = nullptr;
         InfoFn info = nullptr;
+        SetIntFn setInt = nullptr;
         std::uint64_t me = 0;
     } g_steam;
 
@@ -181,6 +188,7 @@ namespace
 
     std::unordered_map<std::uint64_t, Peer> g_peers;
     bool g_active = false;
+    bool g_relaySet = false;
     bool g_onlineEnabled = true;
     bool g_settingsRead = false;
     // The switch as the Armory page last left it, when it was last read, and
@@ -388,6 +396,18 @@ namespace
     }
 
     // ---- Steam ----
+    bool CallBool(SetIntFn fn, void* self, int config, std::int32_t value)
+    {
+        __try
+        {
+            return fn(self, config, value);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
     void* CallGetter(GetInterfaceFn getter)
     {
         if (!getter)
@@ -434,6 +454,8 @@ namespace
         const auto messages = reinterpret_cast<GetInterfaceFn>(
             get("SteamAPI_SteamNetworkingMessages_SteamAPI_v002"));
         const auto user = reinterpret_cast<GetInterfaceFn>(get("SteamAPI_SteamUser_v023"));
+        const auto utils = reinterpret_cast<GetInterfaceFn>(
+            get("SteamAPI_SteamNetworkingUtils_SteamAPI_v004"));
         const auto steamId = reinterpret_cast<SteamIdFn>(
             get("SteamAPI_ISteamUser_GetSteamID"));
         g_steam.send = reinterpret_cast<SendFn>(
@@ -446,6 +468,8 @@ namespace
             get("SteamAPI_ISteamNetworkingMessages_AcceptSessionWithUser"));
         g_steam.info = reinterpret_cast<InfoFn>(
             get("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo"));
+        g_steam.setInt = reinterpret_cast<SetIntFn>(
+            get("SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32"));
 
         if (!messages || !user || !steamId || !g_steam.send || !g_steam.receive ||
             !g_steam.close)
@@ -459,6 +483,7 @@ namespace
             g_steam.messages = messages();
             void* steamUser = user();
             g_steam.me = steamUser ? steamId(steamUser) : 0;
+            g_steam.utils = utils ? utils() : nullptr;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -474,21 +499,27 @@ namespace
         {
             void* gameMessages = CallGetter(reinterpret_cast<GetInterfaceFn>(
                 GetProcAddress(game, "SteamNetworkingMessages_LibV2")));
+            void* gameUtils = CallGetter(reinterpret_cast<GetInterfaceFn>(
+                GetProcAddress(game, "SteamNetworkingUtils_LibV4")));
+
             if (gameMessages && gameMessages != g_steam.messages)
             {
                 g_steam.otherMessages = g_steam.messages;
                 g_steam.messages = gameMessages;
+                g_steam.otherUtils = g_steam.utils != gameUtils ? g_steam.utils : nullptr;
+                g_steam.utils = gameUtils ? gameUtils : g_steam.utils;
                 g_steam.inProcess = true;
             }
         }
 
         g_steam.ok = g_steam.messages && g_steam.me != 0;
 
-        Log("[online] Steam P2P %s through %s (session accept %s, "
+        Log("[online] Steam P2P %s through %s (relay settings %s, session accept %s, "
             "session info %s, your SteamID %llu)",
             g_steam.ok ? "ready" : "not available - off",
             g_steam.inProcess ? "CS2's own networking (the Steam client's read too)"
                               : "the Steam client",
+            g_steam.utils && g_steam.setInt ? "found" : "missing",
             g_steam.accept ? "found" : "missing",
             g_steam.info ? "found" : "missing",
             static_cast<unsigned long long>(g_steam.me));
@@ -496,12 +527,31 @@ namespace
         return g_steam.ok;
     }
 
+    // Relay only while online in a match: no peer ever learns your IP address
+    // (and you never learn theirs). Switched back to Steam's default when the
+    // match ends, so CS2's own connections keep their normal settings in the
+    // menu.
+    void SetRelayOnly(bool on)
+    {
+        if (!g_steam.utils || !g_steam.setInt || g_relaySet == on)
+            return;
+
+        if (g_steam.otherUtils)
+            CallBool(g_steam.setInt, g_steam.otherUtils, CONFIG_ICE_ENABLE,
+                     on ? ICE_DISABLE : ICE_DEFAULT);
+
+        if (CallBool(g_steam.setInt, g_steam.utils, CONFIG_ICE_ENABLE,
+                     on ? ICE_DISABLE : ICE_DEFAULT))
+        {
+            g_relaySet = on;
+            Log("[online] relay only: %s",
+                on ? "no IP address is shared with other players"
+                   : "Steam's P2P settings back to their defaults");
+        }
+    }
+
     int SendTo(std::uint64_t steamId, const std::vector<std::uint8_t>& packet)
     {
-        // No ICE setting is written, here or anywhere: CONFIG_ICE_ENABLE is a
-        // global in CS2's own networking library, so writing it reached the
-        // game's Game Coordinator connection as well as ours.
-
         Identity to{};
         to.type = IDENTITY_STEAMID;
         to.size = 8;
@@ -1728,6 +1778,7 @@ namespace
         g_peers.clear();
         g_knifeOriginal.clear();
         g_pawns.clear();
+        SetRelayOnly(false);
         g_active = false;
         Log("[online] sessions closed - other players' guns, knives, gloves and "
             "agents are back to how the game draws them");
@@ -1782,6 +1833,7 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
     if (!g_active && steam)
     {
         g_active = true;
+        SetRelayOnly(true);
         Log("[online] on (Phase 7: other n1ssan players' guns, knives, gloves "
             "and agents are painted on your screen only)");
     }
@@ -1859,6 +1911,7 @@ void Online::Shutdown()
     g_peers.clear();
     g_knifeOriginal.clear();
     g_pawns.clear();
+    SetRelayOnly(false);
     g_active = false;
 }
 
