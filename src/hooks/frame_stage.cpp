@@ -425,18 +425,138 @@ static uintptr_t MatchdetectGetPawn()
 // the pawn heuristic alone can stay latched in "in match". The network client
 // reports SIGNONSTATE_FULL (6) only for a real session; the menu's background
 // map carries its own flag.
-static constexpr uintptr_t RVA_NETWORK_GAME_CLIENT = 0x9B88C0;
-static constexpr uintptr_t RVA_NETWORK_BACKGROUND_MAP = 0x2C143F;
+//
+// The global that holds the client used to be a hardcoded engine2 RVA
+// (0x9B88C0). The 2026-12-18 CS2 update moved it and zeroed the old slot, so
+// ReadNetworkState failed every frame: the quiet-menu gate saw a constant
+// "unavailable" state, released the first Armory inventory pass at the 20 s
+// settle mark while the Game Coordinator was still connecting, and CS2 died in
+// networksystem.dll+0x4C5B4. The global is now discovered once per process by
+// scanning engine2's .data for the object (engine2 vtable + plausible
+// sign-on / max-clients fields) and cached, so the next update does not have to
+// move it back by hand. The background-map byte lived in engine2's .text in the
+// old build and is no longer readable there; when it is unknown the match test
+// falls back to the pawn heuristic.
 static constexpr uintptr_t NET_OFF_SIGNON_STATE = 0x230;
 static constexpr uintptr_t NET_OFF_MAX_CLIENTS = 0x240;
 
 struct NetworkState
 {
     bool available = false;
+    bool backgroundKnown = false;
     int32_t signOn = -1;
     int32_t maxClients = 0;
     bool backgroundMap = false;
 };
+
+static uintptr_t g_networkClientRva = 0;
+static uint64_t  g_networkScanAtMs = 0;
+
+// One pass over engine2's .data section for a pointer whose target looks like
+// the network game client: a vtable inside engine2 (before .data) and a
+// sign-on / max-clients pair within their enums at the known field offsets.
+static uintptr_t FindNetworkGameClientRva(const ModuleInfo& engine)
+{
+    uint32_t lfanew = 0;
+    if (!SafeReadU32(engine.base + 0x3C, lfanew) || lfanew == 0 || lfanew > 0x1000)
+        return 0;
+
+    const uintptr_t nt = engine.base + lfanew;
+    uint16_t sectionCount = 0;
+    uint16_t optionalSize = 0;
+
+    if (!SafeReadU16(nt + 6, sectionCount) || !SafeReadU16(nt + 20, optionalSize) ||
+        sectionCount == 0 || sectionCount > 96)
+    {
+        return 0;
+    }
+
+    const uintptr_t sectionTable = nt + 24 + optionalSize;
+
+    for (uint16_t i = 0; i < sectionCount; ++i)
+    {
+        const uintptr_t entry = sectionTable + (uintptr_t)i * 40;
+        uint32_t nameLo = 0;
+        uint32_t nameHi = 0;
+
+        if (!SafeReadU32(entry, nameLo) || !SafeReadU32(entry + 4, nameHi))
+            return 0;
+
+        // ".data\0\0"
+        if (nameLo != 0x7461642Eu || (nameHi & 0xFFu) != 0x61u)
+            continue;
+
+        uint32_t virtualSize = 0;
+        uint32_t virtualAddress = 0;
+
+        if (!SafeReadU32(entry + 8, virtualSize) || !SafeReadU32(entry + 12, virtualAddress))
+            return 0;
+
+        if (virtualSize == 0 || virtualAddress == 0 || virtualAddress >= engine.size)
+            return 0;
+
+        const uintptr_t dataStart = engine.base + virtualAddress;
+        const uintptr_t dataEnd = dataStart + virtualSize;
+        const uintptr_t vtableCeiling = dataStart;
+
+        // The client has more than one pointer to it in .data (a second global
+        // and member pointers). The one this code used before the 2026-12-18
+        // update sat at 0x9B88C0 and moved only a few pages (0x9AFB70), so the
+        // candidate nearest that old slot wins. maxClients > 0 also keeps
+        // unrelated zero-filled objects out of the match.
+        constexpr uintptr_t OLD_RVA = 0x9B88C0;
+        uintptr_t bestRva = 0;
+        uintptr_t bestDistance = ~static_cast<uintptr_t>(0);
+
+        for (uintptr_t slot = dataStart; slot + 8 <= dataEnd; slot += 8)
+        {
+            uintptr_t candidate = 0;
+
+            if (!SafeReadQword(slot, candidate) || candidate < 0x10000)
+                continue;
+
+            if (engine.inside(candidate))
+                continue;
+
+            uintptr_t vtable = 0;
+
+            if (!SafeReadQword(candidate, vtable) ||
+                !engine.inside(vtable) || vtable < engine.base + 0x1000 ||
+                vtable >= vtableCeiling)
+            {
+                continue;
+            }
+
+            int32_t signOn = -1;
+            int32_t maxClients = -1;
+
+            if (!SafeReadI32(candidate + NET_OFF_SIGNON_STATE, signOn) ||
+                signOn < 0 || signOn > 6)
+            {
+                continue;
+            }
+
+            if (!SafeReadI32(candidate + NET_OFF_MAX_CLIENTS, maxClients) ||
+                maxClients <= 0 || maxClients > 64)
+            {
+                continue;
+            }
+
+            const uintptr_t rva = slot - engine.base;
+            const uintptr_t distance = rva > OLD_RVA ? rva - OLD_RVA : OLD_RVA - rva;
+
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestRva = rva;
+            }
+        }
+
+        return bestRva;
+    }
+
+    return 0;
+}
 
 static NetworkState ReadNetworkState()
 {
@@ -446,7 +566,37 @@ static NetworkState ReadNetworkState()
     if (!engine.valid()) return state;
 
     uintptr_t client = 0;
-    if (!SafeReadQword(engine.base + RVA_NETWORK_GAME_CLIENT, client) || client < 0x10000)
+    bool haveClient = false;
+
+    if (g_networkClientRva != 0)
+    {
+        haveClient = SafeReadQword(engine.base + g_networkClientRva, client) && client >= 0x10000;
+
+        if (!haveClient)
+            g_networkClientRva = 0;
+    }
+
+    if (!haveClient && g_networkClientRva == 0)
+    {
+        const uint64_t now = NowMs();
+
+        if (g_networkScanAtMs == 0 || now - g_networkScanAtMs >= 1000)
+        {
+            g_networkScanAtMs = now;
+            g_networkClientRva = FindNetworkGameClientRva(engine);
+
+            if (g_networkClientRva != 0)
+            {
+                Log("[match] network game client discovered at engine2+0x%llX",
+                    static_cast<unsigned long long>(g_networkClientRva));
+
+                haveClient =
+                    SafeReadQword(engine.base + g_networkClientRva, client) && client >= 0x10000;
+            }
+        }
+    }
+
+    if (!haveClient || client < 0x10000)
         return state;
 
     int32_t signOn = 0;
@@ -461,14 +611,11 @@ static NetworkState ReadNetworkState()
     if (signOn < 0 || signOn > 6 || maxClients < 0 || maxClients > 64)
         return state;
 
-    uint8_t background = 0;
-    const bool backgroundOk =
-        SafeReadU8(engine.base + RVA_NETWORK_BACKGROUND_MAP, background) && background <= 1;
-
     state.available = true;
     state.signOn = signOn;
     state.maxClients = maxClients;
-    state.backgroundMap = backgroundOk && background == 1;
+    state.backgroundMap = false;
+    state.backgroundKnown = false;
     return state;
 }
 
@@ -814,11 +961,13 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
 
         if (!network.available)
             Log("[match] network state unavailable; using pawn heuristic");
+        else if (!network.backgroundKnown)
+            Log("[match] background-map flag unavailable; match state uses the pawn heuristic");
     }
 
     bool inMatch;
 
-    if (network.available)
+    if (network.available && network.backgroundKnown)
     {
         // SIGNONSTATE_FULL on a real map is an active match. The main menu's
         // background map also reports full sign-on but sets the background flag.
@@ -1068,7 +1217,13 @@ static void RunSkinStage(uint64_t now, bool gloveUpdate)
     const bool settled =
         g_firstFrameMs != 0 &&
         now - g_firstFrameMs >= ARMORY_SETTLE_AFTER_INJECTION_MS;
+    // A network state that cannot be read is not evidence of a quiet menu: the
+    // constant "unavailable" key used to satisfy the quiet window at the 20 s
+    // mark and released the first inventory pass into a still-connecting Game
+    // Coordinator (networksystem.dll+0x4C5B4). Only the max-wait fallback may
+    // open the gate while the state is unknown.
     const bool bootQuiet =
+        network.available &&
         g_lastBootActivityMs != 0 &&
         now - g_lastBootActivityMs >= ARMORY_MENU_QUIET_MS;
     const bool bootMaxWait =
