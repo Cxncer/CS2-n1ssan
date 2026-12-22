@@ -19,6 +19,7 @@
 #include "inventory/runtime_mode.h"
 #include "memory/access.h"
 #include "sdk/entities.h"
+#include "sdk/functions.h"
 #include "sdk/item_view.h"
 #include "skin/apply.h"
 #include "skin/glove_model_refresh.h"
@@ -690,11 +691,13 @@ namespace
             entries.push_back(entry);
     }
 
-    // Everything the player has that another n1ssan can wear: every gun skin
-    // (not only the equipped ones - a peer matches the gun in their hands by its
-    // definition), the knife with its paint, the gloves and the agent. The last
-    // three are resolved the way the Armory's own apply pass resolves them, so
-    // the packet names exactly what the player sees.
+    // Everything the player is actually wearing: the equipped skin for each gun
+    // definition, the equipped knife with its paint, the gloves and the agent.
+    // In Armory mode the resolution is the same one the local apply pass uses,
+    // so the packet names exactly what the player sees - never an arbitrary
+    // inventory item. (Sending the whole inventory and picking the first entry
+    // per definition is why a peer saw the first AK in the inventory while the
+    // player had a different one equipped.)
     void BuildPacket(std::uint8_t team)
     {
         g_mine = Loadout{};
@@ -708,40 +711,81 @@ namespace
 
             if (ArmoryInventory::SnapshotManagedItems(items))
             {
+                // Candidate definitions only: the actual skin comes from the
+                // native Loadout selection resolved below.
+                std::vector<std::uint16_t> gunDefinitions;
+                std::uint16_t knifeCandidate = 0;
+
                 for (const auto& item : items)
                 {
-                    if (entries.size() >= MAX_ENTRIES - 3)
-                        break;
-
                     if (item.definition == 0)
                         continue;
 
-                    // The first knife the projection carries: the Armory keeps
-                    // one per side and the packet has room for one.
                     if (IsKnifeDefinition(item.definition))
                     {
-                        if (!g_mine.knife.definition)
-                            AddEntry(entries, g_mine.knife,
-                                MakeEntry(KIND_KNIFE, item.definition, item.paintKit,
-                                    item.seed, item.wear, -1, false, &item.attachments));
+                        if (!knifeCandidate)
+                            knifeCandidate = item.definition;
                         continue;
                     }
 
-                    // Gloves and the agent come from the equipment assignment
-                    // below; tools, music kits and graffiti are not worn.
                     if (item.definition >= 500 || IsGloveDefinition(item.definition) ||
                         item.quality == 3 || item.paintKit <= 0)
                         continue;
 
-                    if (g_mine.guns.count(item.definition))
+                    if (std::find(gunDefinitions.begin(), gunDefinitions.end(),
+                            item.definition) != gunDefinitions.end())
                         continue;
 
-                    Entry entry;
-                    AddEntry(entries, entry,
-                        MakeEntry(KIND_GUN, item.definition, item.paintKit, item.seed,
-                            item.wear, item.statTrak, item.quality == 12,
-                            &item.attachments));
-                    g_mine.guns[item.definition] = entry;
+                    gunDefinitions.push_back(item.definition);
+                }
+
+                if (team == 2 || team == 3)
+                {
+                    if (knifeCandidate)
+                    {
+                        TargetSkin target{};
+                        Attachments::Set attachments;
+                        std::string detail;
+
+                        if (ArmoryInventory::ResolveTargetForWeapon(knifeCandidate, team, true,
+                                target, detail, &attachments) !=
+                                ArmoryInventory::ArmoryMatch::None &&
+                            target.defIndex && IsKnifeDefinition(target.defIndex))
+                        {
+                            AddEntry(entries, g_mine.knife,
+                                MakeEntry(KIND_KNIFE, target.defIndex, target.paintKit,
+                                    target.resolvedSeed, target.wear, -1, false, &attachments));
+                        }
+                    }
+
+                    for (const std::uint16_t definition : gunDefinitions)
+                    {
+                        if (entries.size() >= MAX_ENTRIES - 3)
+                            break;
+
+                        TargetSkin target{};
+                        Attachments::Set attachments;
+                        std::string detail;
+
+                        if (ArmoryInventory::ResolveTargetForWeapon(definition, team, false,
+                                target, detail, &attachments) ==
+                            ArmoryInventory::ArmoryMatch::None)
+                            continue;
+
+                        if (target.defIndex != definition || target.paintKit <= 0)
+                            continue;
+
+                        if (g_mine.guns.count(target.defIndex))
+                            continue;
+
+                        Entry entry;
+                        AddEntry(entries, entry,
+                            MakeEntry(KIND_GUN, target.defIndex, target.paintKit,
+                                target.resolvedSeed, target.wear,
+                                target.statTrak ? target.statTrakKills : -1,
+                                target.souvenir, &attachments));
+                        g_mine.guns[target.defIndex] = entry;
+                    }
                 }
             }
 
@@ -1482,6 +1526,23 @@ namespace
                GloveModelRefresh::ApplyAgentModel(reinterpret_cast<void*>(pawn), model);
     }
 
+    bool ShowPeerGloves(uintptr_t pawn)
+    {
+        if (!pGloveSetBodyGroup)
+            return false;
+
+        __try
+        {
+            pGloveSetBodyGroup(reinterpret_cast<void*>(pawn),
+                "first_or_third_person", 1);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
     void GlovesOn(uintptr_t pawn, PawnLook& look, const Loadout* loadout,
                   std::uint32_t account, int& budget)
     {
@@ -1516,6 +1577,22 @@ namespace
         if (!DressGloveItemView(item, gloves->definition, gloves->paintKit,
                 static_cast<int>(gloves->seed), gloves->wear, account))
             return;
+
+        // DressGloveItemView is the lineup half of the glove write and does not
+        // touch the pawn's glove bodygroup. Applying the local glove sets the
+        // same group before flagging the rebuild; without it the peer's glove
+        // mesh never switches to the item view we just wrote, so their gloves
+        // stayed invisible even though the log said "painted".
+        if (!ShowPeerGloves(pawn))
+        {
+            static bool loggedBodyGroup = false;
+
+            if (!loggedBodyGroup)
+            {
+                loggedBodyGroup = true;
+                Log("[online] peer glove bodygroup could not be set - peer gloves may stay hidden");
+            }
+        }
 
         // Writing the glove item view does not release the glove mesh CS2 already
         // built from their own gloves, so both models were drawn in the same
