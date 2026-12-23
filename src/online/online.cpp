@@ -175,6 +175,7 @@ namespace
 
     struct Peer
     {
+        std::string name;               // CS2 player name as last scanned
         bool here = false;
         bool answered = false;          // sent us a packet: runs n1ssan Online
         ULONGLONG heardAt = 0;
@@ -206,6 +207,7 @@ namespace
     ULONGLONG g_nextScan = 0;
     ULONGLONG g_nextApply = 0;
     ULONGLONG g_nextStatus = 0;
+    ULONGLONG g_nextFile = 0;
     std::vector<std::uint8_t> g_packet;
     std::uint64_t g_packetHash = 0;
     Loadout g_mine;
@@ -949,8 +951,31 @@ namespace
     // ---- the players in the match ----
     struct PlayerScan
     {
-        std::vector<std::uint64_t> steamIds;
+        std::vector<std::pair<std::uint64_t, std::string>> players;
     };
+
+    // The player's display name is a fixed char array on the controller. Read
+    // it byte by byte so a bad pointer simply ends the name, not the scan.
+    std::string ReadPlayerName(uintptr_t entity)
+    {
+        if (!g_off.CTRL_PlayerName)
+            return std::string();
+
+        std::string name;
+        name.reserve(32);
+
+        for (int i = 0; i < 63; ++i)
+        {
+            std::uint8_t byte = 0;
+            if (!SafeReadU8(entity + g_off.CTRL_PlayerName + static_cast<uintptr_t>(i), byte) || byte == 0)
+                break;
+            if (byte < 32 || byte >= 127)
+                break;
+            name.push_back(static_cast<char>(byte));
+        }
+
+        return name;
+    }
 
     bool VisitController(uintptr_t entity, uint32_t index, const char* designer,
                          void* raw)
@@ -974,7 +999,7 @@ namespace
         if (steamId == 0 || steamId == g_steam.me || (steamId >> 52) != 0x011)
             return true;
 
-        scan->steamIds.push_back(steamId);
+        scan->players.emplace_back(steamId, ReadPlayerName(entity));
         return true;
     }
 
@@ -989,10 +1014,12 @@ namespace
         PlayerScan scan;
         ForEachEntity(1, 0x3FFF, VisitController, &scan);
 
-        for (std::uint64_t steamId : scan.steamIds)
+        for (const auto& [steamId, name] : scan.players)
         {
             Peer& peer = g_peers[steamId];
             peer.here = true;
+            if (!name.empty())
+                peer.name = name;
 
             if (!peer.answered)
                 AcceptFrom(steamId);   // their hello may already wait for us
@@ -1823,6 +1850,7 @@ namespace
 
             Online::PeerView row;
             row.steamId = std::to_string(steamId);
+            row.name = peer.name;
             row.answered = peer.answered;
             row.skins = static_cast<int>(peer.loadout.guns.size());
             row.knife = peer.loadout.knife.definition != 0;
@@ -1844,6 +1872,141 @@ namespace
         g_view = std::move(view);
     }
 
+    std::string JsonEscape(const std::string& input)
+    {
+        std::string out;
+        out.reserve(input.size() + 8);
+
+        for (const char raw : input)
+        {
+            const unsigned char c = static_cast<unsigned char>(raw);
+
+            if (c == '"' || c == '\\')
+            {
+                out.push_back('\\');
+                out.push_back(static_cast<char>(c));
+            }
+            else if (c < 32 || c >= 127)
+            {
+                out.push_back('?');
+            }
+            else
+            {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+
+        return out;
+    }
+
+    // Writes status\online-<pid>.json for the Bridge: the Armory page shows the
+    // players in the match and who of them runs n1ssan. Written atomically so
+    // the Bridge never reads half a document.
+    void WriteStatusDocument()
+    {
+        const char* directory = StatusDirectoryPath();
+        if (!directory || !*directory)
+            return;
+
+        std::string status;
+        std::vector<Online::PeerView> view;
+        bool enabled = false;
+
+        {
+            const std::lock_guard<std::mutex> lock(g_viewMutex);
+            status = g_status;
+            view = g_view;
+            enabled = g_onlineEnabled;
+        }
+
+        SYSTEMTIME utc{};
+        GetSystemTime(&utc);
+
+        char generatedAt[32]{};
+        std::snprintf(generatedAt, sizeof(generatedAt),
+            "%04u-%02u-%02uT%02u:%02u:%02uZ",
+            utc.wYear, utc.wMonth, utc.wDay,
+            utc.wHour, utc.wMinute, utc.wSecond);
+
+        std::string body;
+        body.reserve(512 + view.size() * 192);
+        body += "{\"protocol\":1,\"generatedAt\":\"";
+        body += generatedAt;
+        body += "\",\"processId\":";
+        char number[32]{};
+        std::snprintf(number, sizeof(number), "%lu",
+            static_cast<unsigned long>(GetCurrentProcessId()));
+        body += number;
+        body += ",\"enabled\":";
+        body += enabled ? "true" : "false";
+        body += ",\"status\":\"";
+        body += JsonEscape(status);
+        body += "\",\"peers\":[";
+
+        for (std::size_t i = 0; i < view.size(); ++i)
+        {
+            const Online::PeerView& peer = view[i];
+            if (i) body += ',';
+
+            body += "{\"steamId\":\"";
+            body += JsonEscape(peer.steamId);
+            body += "\",\"name\":\"";
+            body += JsonEscape(peer.name);
+            body += "\",\"answered\":";
+            body += peer.answered ? "true" : "false";
+            char fields[160]{};
+            std::snprintf(fields, sizeof(fields),
+                ",\"skins\":%d,\"knife\":%s,\"gloves\":%s,\"agent\":%s,\"secondsAgo\":%d}",
+                peer.skins, peer.knife ? "true" : "false",
+                peer.gloves ? "true" : "false", peer.agent ? "true" : "false",
+                peer.secondsAgo);
+            body += fields;
+        }
+
+        body += "]}";
+
+        char target[MAX_PATH]{};
+        if (sprintf_s(target, "%s\\online-%lu.json", directory,
+                static_cast<unsigned long>(GetCurrentProcessId())) <= 0)
+            return;
+
+        char temporary[MAX_PATH]{};
+        if (sprintf_s(temporary, "%s.tmp", target) <= 0)
+            return;
+
+        HANDLE file = CreateFileA(temporary, GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return;
+
+        DWORD written = 0;
+        const bool ok =
+            WriteFile(file, body.data(), static_cast<DWORD>(body.size()),
+                &written, nullptr) != 0 && written == body.size();
+        CloseHandle(file);
+
+        if (!ok)
+        {
+            DeleteFileA(temporary);
+            return;
+        }
+
+        if (!MoveFileExA(temporary, target,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            DeleteFileA(temporary);
+        }
+    }
+
+    void MaybeWriteStatus(ULONGLONG now)
+    {
+        if (now < g_nextFile)
+            return;
+
+        g_nextFile = now + 500;
+        WriteStatusDocument();
+    }
+
     void Stop()
     {
         for (const auto& [steamId, peer] : g_peers)
@@ -1855,6 +2018,10 @@ namespace
         g_peers.clear();
         g_knifeOriginal.clear();
         g_pawns.clear();
+        {
+            const std::lock_guard<std::mutex> lock(g_viewMutex);
+            g_view.clear();
+        }
         SetRelayOnly(false);
         g_active = false;
         Log("[online] sessions closed - other players' guns, knives, gloves and "
@@ -1881,6 +2048,7 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
             Stop();
 
         SetStatus("Off");
+        MaybeWriteStatus(now);
         return;
     }
 
@@ -1902,6 +2070,7 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
             Stop();
 
         SetStatus("On - waiting for a match");
+        MaybeWriteStatus(now);
         return;
     }
 
@@ -1918,6 +2087,7 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
     if (!steam)
     {
         SetStatus("Steam P2P isn't available");
+        MaybeWriteStatus(now);
         return;
     }
 
@@ -1972,6 +2142,8 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
             "On - %d player(s) here, %d on n1ssan", here, answered);
         SetStatus(text);
     }
+
+    MaybeWriteStatus(now);
 }
 
 void Online::Shutdown()

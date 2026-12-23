@@ -30,6 +30,7 @@ namespace Online
     struct PeerView
     {
         std::string steamId;      // decimal, for the log / a future menu row
+        std::string name;         // CS2 player name, empty when not readable
         bool answered = false;    // sent us a packet: runs n1ssan Online
         int skins = 0;            // gun skins in their packet
         bool knife = false;       // ... and a knife, gloves, an agent

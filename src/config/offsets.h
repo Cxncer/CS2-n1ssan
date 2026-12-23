@@ -144,6 +144,9 @@ struct Offsets
 
     uintptr_t CTRL_SteamID = 0;
     uintptr_t CTRL_hPawn = 0;
+    // Player display name (char[]). Schema-resolved only; 0 leaves the name
+    // empty and the Armory online list falls back to the SteamID.
+    uintptr_t CTRL_PlayerName = 0;
 };
 
 extern Offsets g_off;

@@ -77,6 +77,7 @@ namespace
         { "WS_MyWeapons",        "CPlayer_WeaponServices", "m_hMyWeapons",         &g_off.WS_MyWeapons },
         { "CTRL_SteamID",        "CBasePlayerController", "m_steamID",            &g_off.CTRL_SteamID },
         { "CTRL_hPawn",          "CCSPlayerController", "m_hPlayerPawn",           &g_off.CTRL_hPawn },
+        { "CTRL_PlayerName",     "CCSPlayerController|CBasePlayerController", "m_szPlayerName", &g_off.CTRL_PlayerName },
     };
 
     // Fields a paint write lands on. Losing one of these means the constants are
@@ -274,6 +275,7 @@ void ResolveOffsets()
 
     g_off.CTRL_SteamID = FB_CTRL_SteamID;
     g_off.CTRL_hPawn = FB_CTRL_hPawn;
+    g_off.CTRL_PlayerName = 0;
 
     ApplySchemaOverrides();
 
