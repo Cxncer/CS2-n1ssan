@@ -1915,13 +1915,31 @@ void ArmoryMainThreadTick()
 // which must not be entered from inside the client's net-update callback.
 void OnlineMainThreadTick()
 {
+    static bool wasInMatch = false;
+    const bool inMatch = g_onlineInMatch.load(std::memory_order_relaxed);
+
+    // Fully idle at the main menu: no tick, no feature-file read and no
+    // status-file write before a match starts. Outside a match the module only
+    // closes what the last match opened.
+    if (!inMatch)
+    {
+        if (wasInMatch)
+        {
+            wasInMatch = false;
+            Online::EndMatch();
+        }
+
+        return;
+    }
+
+    wasInMatch = true;
+
     if (!Online::Enabled() || !FeatureFlags::Enabled(FeatureFlags::Module::Online))
         return;
 
     __try
     {
-        Online::Tick(g_onlinePawn.load(std::memory_order_relaxed),
-                     g_onlineInMatch.load(std::memory_order_relaxed));
+        Online::Tick(g_onlinePawn.load(std::memory_order_relaxed), true);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {

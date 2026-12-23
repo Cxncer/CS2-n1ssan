@@ -39,9 +39,13 @@ namespace Online
         int secondsAgo = -1;      // since their last packet (-1: never)
     };
 
-    // FrameStageNotify stage 7 (game thread). Safe to call outside a match: it
-    // closes sessions and keeps the relay setting back while idle.
+    // Main thread, inside a match only. Returns at once when inMatch is false:
+    // no feature-file read, no status-file write, no Steam call.
     void Tick(uintptr_t localPawn, bool inMatch);
+
+    // Main thread, once when a match ends: closes sessions and applies a switch
+    // that was held during the match. No file read or write.
+    void EndMatch();
 
     // Unload (any thread): sessions closed, Steam's P2P settings back.
     void Shutdown();

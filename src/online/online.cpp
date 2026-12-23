@@ -370,10 +370,9 @@ namespace
                 enabled ? "on" : "off", FeaturesPath().c_str(), SettingsPath().c_str());
     }
 
-    // Applies the switch. Outside a match it takes effect at once: sessions
-    // open and close as a group, which is what "sessions close when Online turns
-    // off" already does. Inside one the live connections are left alone, and the
-    // switch is applied the moment the match ends.
+    // Applies the switch. With no live session it takes effect at once. While
+    // sessions are open the live connections are left alone, and the switch is
+    // applied when the match ends.
     void ApplySwitch(bool inMatch)
     {
         if (g_wantEnabled == g_onlineEnabled)
@@ -382,7 +381,7 @@ namespace
             return;
         }
 
-        if (inMatch)
+        if (inMatch && g_active)
         {
             if (!g_switchHeld)
             {
@@ -2124,14 +2123,19 @@ namespace
 
 bool Online::Enabled()
 {
-    RefreshWanted();
+    // No file read here: the switch is read inside a match only.
     return g_onlineEnabled;
 }
 
 void Online::Tick(uintptr_t localPawn, bool inMatch)
 {
+    // Fully idle before a match starts: no feature-file read, no status-file
+    // write and no Steam call. EndMatch() closes what a match opened.
+    if (!inMatch)
+        return;
+
     RefreshWanted();
-    ApplySwitch(inMatch);
+    ApplySwitch(true);
 
     const ULONGLONG now = GetTickCount64();
 
@@ -2145,27 +2149,12 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
         return;
     }
 
-    // No call into Steam's networking happens before a match.
-    //
-    // Three sessions died at networksystem.dll+0x4C5B4 (read of null+0x368, out
-    // of steamnetworkingsockets.dll) at the main menu, a second after the
-    // inventory was staged and with no match ever seen: CS2's networking was
-    // still opening its Game Coordinator connection and this module was already
-    // reading its interface (ResolveSteam's getters, and a per-frame receive).
-    // Nothing of ours can be waiting there - a peer only exists inside a match -
-    // so the library is left completely alone until one starts.
-    if (!inMatch)
-    {
-        // A match that just ended: close what it opened, once, and then say
-        // nothing more to Steam until the next one. g_active is false in the
-        // menu, so this runs at most once per match.
-        if (g_active)
-            Stop();
-
-        SetStatus("On - waiting for a match");
-        MaybeWriteStatus(now);
-        return;
-    }
+    // No call into Steam's networking happens before a match. Three sessions
+    // died at networksystem.dll+0x4C5B4 (read of null+0x368, out of
+    // steamnetworkingsockets.dll) at the main menu: CS2's networking was still
+    // opening its Game Coordinator connection. Nothing of ours can be waiting
+    // there - a peer only exists inside a match - so the library is left
+    // completely alone until one starts.
 
     const bool steam = ResolveSteam();
 
@@ -2237,6 +2226,24 @@ void Online::Tick(uintptr_t localPawn, bool inMatch)
     }
 
     MaybeWriteStatus(now);
+}
+
+void Online::EndMatch()
+{
+    if (g_active)
+    {
+        Stop();
+        SetStatus("Off");
+    }
+
+    // A switch held during the match takes effect now.
+    if (g_wantEnabled != g_onlineEnabled)
+    {
+        g_onlineEnabled = g_wantEnabled;
+        g_switchHeld = false;
+        Log("[online] switched %s - the match ended",
+            g_onlineEnabled ? "on" : "off");
+    }
 }
 
 void Online::Shutdown()
