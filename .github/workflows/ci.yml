@@ -22,6 +22,15 @@ jobs:
       - name: Restore NuGet packages
         run: nuget restore packages.config -PackagesDirectory packages
 
+      # minhook.targets picks the static library by PlatformToolset, and the
+      # package ships up to v141 while the project builds with v143. Place the
+      # x64 release (/MD) library where the linker expects it.
+      - name: Prepare MinHook library
+        shell: pwsh
+        run: |
+          $lib = 'packages/minhook.1.3.3/lib/native/lib'
+          Copy-Item "$lib/libMinHook-x64-v141-md.lib" "$lib/libMinHook.lib" -Force
+
       - name: Build Release x64
         run: msbuild n1ssan-dll.sln -p:Configuration=Release -p:Platform=x64 -m -v:m -nologo
 
