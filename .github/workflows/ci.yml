@@ -17,6 +17,11 @@ jobs:
       # No warnings-as-errors yet: the existing tree has warnings that predate
       # this job, and a red build from those would only teach people to ignore
       # it. Turn that on once they are cleared.
+      # MinHook comes from NuGet (packages.config) and the packages folder is
+      # not committed, so restore it before the build.
+      - name: Restore NuGet packages
+        run: nuget restore packages.config -PackagesDirectory packages
+
       - name: Build Release x64
         run: msbuild n1ssan-dll.sln -p:Configuration=Release -p:Platform=x64 -m -v:m -nologo
 
