@@ -8,4 +8,4 @@
 // Scheme: Beta.Build.vMAJOR.MINOR.PATCH (matches the workspace VERSION file).
 // This is the only place the number lives; the overlay reads it, and the log
 // records it at start-up.
-inline constexpr const char* kOverlayVersion = "Beta.Build.v1.0.5";
+inline constexpr const char* kOverlayVersion = "Beta.Build.v1.0.6";
