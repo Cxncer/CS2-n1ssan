@@ -89,6 +89,7 @@ namespace
     using InfoFn = int(__cdecl*)(void* self, const Identity* who, void* info,
                                  void* quickStatus);
     using SteamIdFn = std::uint64_t(__cdecl*)(void* user);
+    using FriendsNameFn = const char* (__cdecl*)(void* self, std::uint64_t steamId);
     using SetIntFn = bool(__cdecl*)(void* utils, int config, std::int32_t value);
     using ReleaseFn = void(__cdecl*)(void* message);
 
@@ -101,6 +102,8 @@ namespace
         void* utils = nullptr;
         void* otherMessages = nullptr;  // the Steam client's copy, read too
         void* otherUtils = nullptr;
+        void* friends = nullptr;        // persona names, used as the name fallback
+        FriendsNameFn friendName = nullptr;
         bool inProcess = false;
         SendFn send = nullptr;
         ReceiveFn receive = nullptr;
@@ -473,6 +476,33 @@ namespace
             get("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo"));
         g_steam.setInt = reinterpret_cast<SetIntFn>(
             get("SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32"));
+
+        // Persona names: used only when a player's controller name cannot be read.
+        // The Friends interface version follows the Steamworks SDK, so the known
+        // names are tried in order.
+        g_steam.friendName = reinterpret_cast<FriendsNameFn>(
+            get("SteamAPI_ISteamFriends_GetFriendPersonaName"));
+
+        if (g_steam.friendName)
+        {
+            static const char* const friendGetters[] = {
+                "SteamAPI_SteamFriends_v019",
+                "SteamAPI_SteamFriends_v018",
+                "SteamAPI_SteamFriends_v017",
+                "SteamAPI_SteamFriends_v016",
+                "SteamAPI_SteamFriends_v015",
+            };
+
+            for (const char* name : friendGetters)
+            {
+                const auto getter = reinterpret_cast<GetInterfaceFn>(get(name));
+                if (!getter)
+                    continue;
+                g_steam.friends = CallGetter(getter);
+                if (g_steam.friends)
+                    break;
+            }
+        }
 
         if (!messages || !user || !steamId || !g_steam.send || !g_steam.receive ||
             !g_steam.close)
@@ -954,6 +984,58 @@ namespace
         std::vector<std::pair<std::uint64_t, std::string>> players;
     };
 
+    // Copies Steam's persona name into a fixed buffer inside its own __try:
+    // the returned pointer belongs to Steam and may not be readable.
+    bool ReadSteamPersonaName(std::uint64_t steamId, char* buffer, std::size_t size)
+    {
+        if (!g_steam.friends || !g_steam.friendName || !buffer || size < 2)
+            return false;
+
+        bool copied = false;
+
+        __try
+        {
+            const char* name = g_steam.friendName(g_steam.friends, steamId);
+
+            if (name)
+            {
+                std::size_t i = 0;
+                for (; i + 1 < size && name[i]; ++i)
+                {
+                    const unsigned char c = static_cast<unsigned char>(name[i]);
+                    buffer[i] = (c >= 32 && c < 127) ? static_cast<char>(c) : '?';
+                }
+                buffer[i] = '\0';
+                copied = i > 0;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+
+        return copied;
+    }
+
+    // Steam's name for an account when the schema name could not be read.
+    // "[unknown]" is its placeholder while the profile is still loading, so it
+    // counts as no name yet and the next scan tries again.
+    std::string SteamPersonaName(std::uint64_t steamId)
+    {
+        if (!steamId)
+            return std::string();
+
+        char text[128]{};
+
+        if (!ReadSteamPersonaName(steamId, text, sizeof(text)))
+            return std::string();
+
+        if (text[0] == '[')
+            return std::string();
+
+        return std::string(text);
+    }
+
     // The player's display name is a fixed char array on the controller. Read
     // it byte by byte so a bad pointer simply ends the name, not the scan.
     std::string ReadPlayerName(uintptr_t entity)
@@ -1018,8 +1100,19 @@ namespace
         {
             Peer& peer = g_peers[steamId];
             peer.here = true;
+
             if (!name.empty())
+            {
                 peer.name = name;
+            }
+            else if (peer.name.empty())
+            {
+                // The schema name could not be read: ask Steam for the persona
+                // name instead of showing the raw SteamID.
+                const std::string steamName = SteamPersonaName(steamId);
+                if (!steamName.empty())
+                    peer.name = steamName;
+            }
 
             if (!peer.answered)
                 AcceptFrom(steamId);   // their hello may already wait for us
