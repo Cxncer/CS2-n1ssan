@@ -6,10 +6,6 @@
 #include "memory/access.h"
 #include "memory/scanner.h"
 
-// sdk/item_view.h carries the global ATTR_* attribute ids, which collide with
-// the ids this file keeps locally, so only the one helper is named here.
-void SetCustomName(uintptr_t item, const std::string& name);
-
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -406,18 +402,6 @@ namespace
             buffer[0] = 0;
             return false;
         }
-    }
-
-    // The object whose name field CS2 reads for `id`: the view the inventory
-    // hands out, else the cache object itself.
-    uintptr_t NameTarget(uint64_t id, void*& cached)
-    {
-        cached = LootSOCache::Find(id);
-
-        if (void* view = ViewLookup(id))
-            return reinterpret_cast<uintptr_t>(view);
-
-        return reinterpret_cast<uintptr_t>(cached);
     }
 
     // One walk serves both jobs: the highest slot NextPosition() numbers from,
@@ -907,13 +891,6 @@ namespace LootSOCache
         return acknowledged;
     }
 
-    // Kept apart from the __try below: a function holding a std::string may not
-    // also carry SEH (C2712), and this one has to build the empty name.
-    static void WriteEmptyName(uintptr_t item)
-    {
-        SetCustomName(item, std::string());
-    }
-
     // SEH and an unwinding object can't share a function (C2712), so the field is
     // copied out first.
     static bool CopyNameFieldAt(uintptr_t item, uintptr_t offset, char (&buffer)[161])
@@ -939,8 +916,11 @@ namespace LootSOCache
     {
         out.clear();
 
-        void* item = Find(id);
-        if (!item)
+        // The name lives in the C_EconItemView CS2 draws, never in the small
+        // cache object: reading 161 bytes at view offsets from that object is
+        // an out-of-bounds read of whatever follows it on the heap.
+        void* view = ViewLookup(id);
+        if (!view)
             return false;
 
         // What CS2 answers for the name is what the card draws, so it is asked
@@ -948,7 +928,7 @@ namespace LootSOCache
         {
             char shown[161]{};
 
-            if (ReadViewNameAt(reinterpret_cast<uintptr_t>(ViewLookup(id)), shown) && shown[0])
+            if (ReadViewNameAt(reinterpret_cast<uintptr_t>(view), shown) && shown[0])
             {
                 std::string text;
                 bool clean = true;
@@ -988,7 +968,7 @@ namespace LootSOCache
             if (!offset)
                 continue;
 
-            if (!CopyNameFieldAt(reinterpret_cast<uintptr_t>(item), offset, buffer))
+            if (!CopyNameFieldAt(reinterpret_cast<uintptr_t>(view), offset, buffer))
                 continue;
 
             copied = true;
@@ -1085,26 +1065,29 @@ namespace LootSOCache
 
     bool SetCustomNameById(uint64_t id, const std::string& name)
     {
-        void* cached = nullptr;
-        const uintptr_t target = NameTarget(id, cached);
+        // Only the view CS2 draws carries the 161-byte name buffers. The cache
+        // object is a CEconItem (a few dozen bytes); writing the view's name
+        // offsets into it overflows its heap block and corrupts the game's
+        // memory, which surfaced later as crashes in meshsystem, panorama and
+        // networksystem. The cache object is never a name target.
+        void* view = ViewLookup(id);
+        if (!view)
+        {
+            static uint64_t misses = 0;
+            const uint64_t missing = ++misses;
 
-        if (!target)
+            if (missing <= 4 || (missing % 32) == 0)
+            {
+                Log("[socache] name \"%s\" not written for %llu: no item view found",
+                    name.c_str(), static_cast<unsigned long long>(id));
+            }
+
             return false;
+        }
 
-        // The view by id is Lootline's target and the one the card reads. The
-        // cache object is only a fallback: it is written when the view write
-        // failed, never on top of a successful one. v7.10 also wrote it whenever
-        // the two pointers differed, which put 161 raw bytes at the view's name
-        // offsets inside an object whose real layout is not proven - a write that
-        // does not fault at the time and shows up later as a corrupted string in
-        // whatever the game owns there (a fault inside networksystem while the
-        // item is re-serialized).
-        bool written = WriteNameAt(target, name.c_str());
+        const uintptr_t target = reinterpret_cast<uintptr_t>(view);
 
-        if (!written && cached && reinterpret_cast<uintptr_t>(cached) != target)
-            written = WriteNameAt(reinterpret_cast<uintptr_t>(cached), name.c_str());
-
-        if (!written)
+        if (!WriteNameAt(target, name.c_str()))
             return false;
 
         char shown[161]{};
@@ -1115,9 +1098,9 @@ namespace LootSOCache
 
         if (count <= 12 || (count % 32) == 0)
         {
-            Log("[socache] name \"%s\" written to %llu at %p (cache object %p): CS2 reads \"%s\"%s",
+            Log("[socache] name \"%s\" written to %llu at %p: CS2 reads \"%s\"%s",
                 name.c_str(), static_cast<unsigned long long>(id),
-                reinterpret_cast<void*>(target), cached,
+                reinterpret_cast<void*>(target),
                 readable ? shown : "", readable ? "" : " (no read-back)");
         }
 
@@ -1127,23 +1110,11 @@ namespace LootSOCache
 
     bool ClearCustomName(uint64_t id)
     {
-        void* item = Find(id);
-        if (!item)
+        void* view = ViewLookup(id);
+        if (!view)
             return false;
 
-        bool written = false;
-
-        __try
-        {
-            WriteEmptyName(reinterpret_cast<uintptr_t>(item));
-            written = true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            written = false;
-        }
-
-        if (!written)
+        if (!WriteNameAt(reinterpret_cast<uintptr_t>(view), ""))
         {
             Log("[socache] clearing the name threw for id=%llu",
                 static_cast<unsigned long long>(id));
@@ -1353,17 +1324,11 @@ namespace LootSOCache
         }
 
         // A name belongs on every item that carries one, not only on a unit.
-        if (!req.customName.empty())
+        if (!req.customName.empty() &&
+            !g_off.EIV_CustomName && !g_off.EIV_CustomNameOverride)
         {
-            if (g_off.EIV_CustomName || g_off.EIV_CustomNameOverride)
-            {
-                SetCustomName(reinterpret_cast<uintptr_t>(item), req.customName);
-            }
-            else
-            {
-                Log("[socache] custom name \"%s\" not written for %llu (no C_EconItemView name field resolved)",
-                    req.customName.c_str(), static_cast<unsigned long long>(req.id));
-            }
+            Log("[socache] custom name \"%s\" not written for %llu (no C_EconItemView name field resolved)",
+                req.customName.c_str(), static_cast<unsigned long long>(req.id));
         }
 
         // Same for the charm: the pair of attributes is what makes the keychain
@@ -1482,10 +1447,12 @@ namespace LootSOCache
                 low ? "written" : "NOT written", high ? "written" : "NOT written");
         }
 
+        // Write the label through the item view, never into the cache object:
+        // the 161-byte name buffers exist only on C_EconItemView.
         if (!req.customName.empty() &&
             (g_off.EIV_CustomName || g_off.EIV_CustomNameOverride))
         {
-            SetCustomName(reinterpret_cast<uintptr_t>(item), req.customName);
+            SetCustomNameById(req.id, req.customName);
         }
 
         return CreateResult::Ok;

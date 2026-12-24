@@ -1,6 +1,9 @@
 #include "skin/glove_attribute_manager.h"
 
+#include <windows.h>
+
 #include "config/offsets.h"
+#include "diagnostics/log.h"
 #include "sdk/functions.h"
 #include "sdk/item_view.h"
 
@@ -116,16 +119,46 @@ namespace GloveAttributeManager
         if (!owned)
             return;
 
-        AttributeVector_t* vector = GetAttributeVector(item);
+        // A record can outlive its view: CS2 frees the glove item view when the
+        // match or the pawn goes away, and Reset() used to dereference that
+        // freed memory (GloveAttributeManager::Release faulted in ResetGloves).
+        // Probe the view here; if it is gone, drop the record without touching
+        // or freeing the buffer the view may already have released.
+        bool live = false;
 
-        if (vector &&
-            vector->data == reinterpret_cast<std::uintptr_t>(owned))
+        __try
         {
-            vector->size = 0;
-            vector->pad = 0;
-            vector->data = 0;
-            vector->allocationCount = 0;
-            vector->growSizeAndFlags = 0;
+            AttributeVector_t* vector = GetAttributeVector(item);
+
+            if (vector &&
+                vector->data == reinterpret_cast<std::uintptr_t>(owned))
+            {
+                vector->size = 0;
+                vector->pad = 0;
+                vector->data = 0;
+                vector->allocationCount = 0;
+                vector->growSizeAndFlags = 0;
+            }
+
+            live = true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            live = false;
+        }
+
+        if (!live)
+        {
+            static uint64_t staleDrops = 0;
+            ++staleDrops;
+
+            if (staleDrops <= 4 || (staleDrops % 32) == 0)
+            {
+                Log("[gloves] dropped a stale glove attribute record (item view is gone): item=%p",
+                    reinterpret_cast<void*>(item));
+            }
+
+            return;
         }
 
         if (pMemFree)
